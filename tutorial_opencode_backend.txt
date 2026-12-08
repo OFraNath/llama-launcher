@@ -11,14 +11,20 @@ EM CADA NOTEBOOK / MÁQUINA
 
 1.  Conecte a máquina à mesma rede Tailscale do PC.
 
-2.  Abra o terminal e instale o plugin: opencode plugin add opencode-models-discovery@latest
+2.  Abra o terminal e instale os plugins: 
+    opencode plugin add opencode-models-discovery@latest
+    opencode plugin add llama-sync@latest
 
 3.  Abra a configuração global do OpenCode (opencode.json ou opencode.jsonc) e adicione este conteúdo:
 
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "opencode-models-discovery@latest"
+    "opencode-models-discovery@latest",
+    {
+      "package": "llama-sync@latest",
+      "options": { "llamacpp": {} }
+    }
   ],
   "providers": {
     "llamacpp": {
@@ -48,4 +54,7 @@ LEMBRETES
     –version
 -   O plugin descobre a lista de modelos. Se o GGUF ativo mudar, talvez
     seja necessário atualizar a lista e selecionar o modelo novamente.
+-   O comando "opencode plugin add llama-sync@latest" grava uma entrada
+    simples, sem opções, que não faz nada. Substitua-a pela forma de
+    objeto do passo 3 (o "llamacpp" é o id do provedor).
 -   Não exponha a porta 5001 à internet. Restrinja o acesso à Tailscale.
