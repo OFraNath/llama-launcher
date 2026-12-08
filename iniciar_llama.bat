@@ -2106,6 +2106,12 @@ function Get-ReasoningLabel {
     return 'automático'
 }
 
+function Get-MtpLabel {
+    param($Model)
+    if ($Model -and $Model.Mtp) { return 'ligado' }
+    return 'desligado'
+}
+
 function Get-BrowserLabel {
     param([string]$Browser)
     switch ($Browser) {
@@ -8054,6 +8060,7 @@ function Show-Settings {
         $meta += ('ctx nativo ' + (Format-Tokens (Get-MaxCtx $Cfg.Model)))
         $meta += (Format-GB $Cfg.Model.Size)
         if ($Cfg.Model.HasVision) { $meta += 'visão disponível' }
+        if ($Cfg.Model.HasMtp) { $meta += 'MTP disponível' }
         foreach ($line in @(Wrap-Text ($meta -join '  ·  ') ($w - 3))) {
             Write-Host ('  ' + $line) -ForegroundColor DarkGray
         }
@@ -8425,6 +8432,7 @@ function Show-StartSummary {
     $feat = @()
     $feat += ('Visão ' + (Get-VisionLabel $Cfg))
     $feat += ('Raciocínio ' + (Get-ReasoningLabel $Cfg.Reasoning))
+    $feat += ('MTP ' + (Get-MtpLabel $Cfg.Model))
     $tpl = Get-TemplateLabel $Cfg.Template
     if ($tpl) { $feat += ('Template ' + $tpl) }
     if ([string]$Cfg.Agent -eq 'on' -and (Test-AgentSupported)) { $feat += 'Agente ligado' }
