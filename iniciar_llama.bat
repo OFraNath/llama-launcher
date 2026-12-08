@@ -1323,8 +1323,10 @@ function Get-Models {
     if (-not (Test-Path -LiteralPath $script:ModelsDir)) { return @() }
     $all = @(Get-ChildItem -LiteralPath $script:ModelsDir -Recurse -File -Filter '*.gguf' -ErrorAction SilentlyContinue)
     $mmAll = @($all | Where-Object { $_.Name -match '(?i)^mmproj' })
+    $mtpAll = @($all | Where-Object { $_.Name -match '(?i)^mtp-' })
     $mains = @($all | Where-Object {
         $_.Name -notmatch '(?i)^mmproj' -and
+        $_.Name -notmatch '(?i)^mtp-' -and
         ($_.Name -notmatch '(?i)-\d{5}-of-\d{5}\.gguf$' -or $_.Name -match '(?i)-00001-of-\d{5}\.gguf$')
     })
 
@@ -1354,6 +1356,10 @@ function Get-Models {
         $mmproj = $null
         if ($mm.Count -gt 0) { $mmproj = $mm[0] }
 
+        $mt = @($mtpAll | Where-Object { $_.DirectoryName -eq $f.DirectoryName } | Sort-Object Length -Descending)
+        $mtp = $null
+        if ($mt.Count -gt 0) { $mtp = $mt[0] }
+
         $base = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
         $display = $base
         if ([int]$dirCounts[$f.DirectoryName] -le 1) {
@@ -1381,6 +1387,8 @@ function Get-Models {
             Meta      = $meta
             Mmproj    = $mmproj
             HasVision = ($null -ne $mmproj)
+            Mtp       = $mtp
+            HasMtp    = ($null -ne $mtp)
         })
 
         [void]$newCache.Add([pscustomobject]@{
@@ -2319,6 +2327,11 @@ function Build-ServerArgs {
     if ($Cfg.Vision -ne 'off' -and $m.Mmproj) {
         $a.Add('--mmproj'); $a.Add([string]$m.Mmproj.FullName)
         if ($Cfg.Vision -eq 'cpu') { $a.Add('--no-mmproj-offload') }
+    }
+    if ($m.Mtp) {
+        $a.Add('--model-draft'); $a.Add([string]$m.Mtp.FullName)
+        $a.Add('--spec-type'); $a.Add('draft-mtp')
+        $a.Add('--spec-draft-n-max'); $a.Add('2')
     }
     if ($Cfg.Reasoning -eq 'off') {
         $a.Add('--reasoning'); $a.Add('off')
@@ -8885,12 +8898,14 @@ function Run-SelfTest {
         $mi = Get-MemoryEstimate $cfg
         $mm = '-'
         if ($m.Mmproj) { $mm = (Format-GB $m.Mmproj.Length) }
+        $mt = '-'
+        if ($m.Mtp) { $mt = (Format-GB $m.Mtp.Length) }
         Write-Host ('{0}' -f $m.Display) -ForegroundColor Cyan
         Write-Host ('  size={0} quant={1} arch={2} layers={3} heads={4} kvheads={5} headDim={6}/{7} maxCtx={8} experts={9}/{10} think={11} parse={12}' -f `
             (Format-GB $m.Size), $m.Quant, $m.Meta.Arch, $m.Meta.Layers, $m.Meta.HeadCount, $headTxt, $m.Meta.HeadDimK, $m.Meta.HeadDimV, `
             $m.Meta.MaxCtx, $m.Meta.Experts, $m.Meta.ExpertsUsed, $m.Meta.HasThinking, $m.Meta.ParseOk)
-        Write-Host ('  mmproj={0}  kv@8K/q8_0={1:0.00} GB  recCtx={2}  status={3}  needV={4:0.00} GB' -f `
-            $mm, $kv8, $cfg.Ctx, $mi.Text, $mi.NeedVram)
+        Write-Host ('  mmproj={0}  mtp={1}  kv@8K/q8_0={2:0.00} GB  recCtx={3}  status={4}  needV={5:0.00} GB' -f `
+            $mm, $mt, $kv8, $cfg.Ctx, $mi.Text, $mi.NeedVram)
         if (-not $m.Meta.ParseOk -and $m.Meta.ParseError) {
             Write-Host ('  parse error: ' + $m.Meta.ParseError) -ForegroundColor Red
         }
