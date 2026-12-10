@@ -7,22 +7,11 @@ title Llama Launcher
 set "LLAMA_ROOT=%~dp0"
 set "LLAMA_BAT=%~f0"
 
-set "LLAMA_PS1=%TEMP%\llama_launcher_%RANDOM%%RANDOM%.ps1"
 set "LLAMA_NEW=%TEMP%\llama_launcher_new_%RANDOM%%RANDOM%.bat"
 set "LLAMA_UPDATE_MARKER=%LLAMA_ROOT%.llama_launcher_commit"
 set "LLAMA_UPDATE_MARKER_TMP=%TEMP%\llama_launcher_commit_%RANDOM%%RANDOM%.tmp"
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$b=$env:LLAMA_BAT; $t=$env:LLAMA_PS1; try { $l=Get-Content -LiteralPath $b -Encoding UTF8; $i=[Array]::IndexOf($l,'#===PS1==='); if($i -lt 0){exit 2}; $l[($i+1)..($l.Count-1)] | Set-Content -LiteralPath $t -Encoding UTF8; exit 0 } catch { exit 3 }"
-if errorlevel 1 (
-    echo [ERRO] Falha ao preparar o launcher.
-    echo.
-    pause
-    exit /b 1
-)
-
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%LLAMA_PS1%" %*
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "& { try { $b = $env:LLAMA_BAT; $t = [System.IO.File]::ReadAllText($b, [System.Text.Encoding]::UTF8); $i = $t.IndexOf(([string][char]10 + '#===PS1===')); if ($i -lt 0) { exit 2 }; & ([scriptblock]::Create($t.Substring($i + 11))) %* } finally { try { [Console]::CursorVisible = $true } catch { } } }"
 set "LLAMA_RC=%ERRORLEVEL%"
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "[Console]::CursorVisible=$true" >nul 2>&1
-del /f /q "%LLAMA_PS1%" >nul 2>&1
 if "%LLAMA_RC%"=="10" (
     copy /y "%LLAMA_NEW%" "%LLAMA_BAT%" >nul 2>&1 && (
         if exist "%LLAMA_UPDATE_MARKER_TMP%" move /y "%LLAMA_UPDATE_MARKER_TMP%" "%LLAMA_UPDATE_MARKER%" >nul 2>&1
@@ -47,12 +36,13 @@ $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-if (-not ('LlamaLauncherJob' -as [type])) {
-    Add-Type -TypeDefinition @'
+function Initialize-NativeAssembly {
+    if (('LlamaLauncherJob' -as [type]) -and ('LlamaFx' -as [type]) -and ('LlamaConsole' -as [type]) -and ('LlamaNative' -as [type])) { return $true }
+    $src = @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
-
 public static class LlamaLauncherJob
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -91,6 +81,22 @@ public static class LlamaLauncherJob
         public UIntPtr PeakJobMemoryUsed;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public UIntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr CreateJobObject(IntPtr attributes, string name);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -105,8 +111,32 @@ public static class LlamaLauncherJob
     static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")]
     static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool Process32FirstW(IntPtr snapshot, ref PROCESSENTRY32 entry);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool Process32NextW(IntPtr snapshot, ref PROCESSENTRY32 entry);
 
     static IntPtr activeJob = IntPtr.Zero;
+
+    public static int GetParentProcessId(int processId)
+    {
+        IntPtr snapshot = CreateToolhelp32Snapshot(0x00000002, 0);
+        if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) return 0;
+        try
+        {
+            PROCESSENTRY32 entry = new PROCESSENTRY32();
+            entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+            if (!Process32FirstW(snapshot, ref entry)) return 0;
+            do
+            {
+                if ((int)entry.th32ProcessID == processId) return (int)entry.th32ParentProcessID;
+            } while (Process32NextW(snapshot, ref entry));
+            return 0;
+        }
+        finally { CloseHandle(snapshot); }
+    }
 
     public static bool PrepareForUpdate()
     {
@@ -174,132 +204,105 @@ public static class LlamaLauncherJob
         return true;
     }
 }
-'@
-}
-try {
-    $parentInfo = Get-CimInstance Win32_Process -Filter ('ProcessId={0}' -f $PID) -ErrorAction Stop
-    $parentPid = [int]$parentInfo.ParentProcessId
-    if (-not [LlamaLauncherJob]::Start($parentPid)) { throw 'Não foi possível ativar o encerramento automático dos processos.' }
-} catch {
-    Write-Host ('Falha ao configurar o encerramento automático: ' + $_.Exception.Message) -ForegroundColor Red
-    exit 1
-}
-
-$script:Root = $env:LLAMA_ROOT
-if ([string]::IsNullOrWhiteSpace($script:Root)) { $script:Root = Split-Path -Parent $PSCommandPath }
-$script:Root = $script:Root.TrimEnd('\')
-$script:RuntimeDir = Join-Path $script:Root 'runtime'
-$script:RuntimeServerDir = Join-Path $script:RuntimeDir 'llama-server'
-$script:UvDir = Join-Path $script:RuntimeDir 'uv'
-$script:PythonDir = Join-Path $script:RuntimeDir 'python'
-$script:UvCacheDir = Join-Path $script:RuntimeDir 'uv-cache'
-$script:SetupDir = Join-Path $script:RuntimeDir 'setup'
-$script:ServerExe = Join-Path $script:Root 'llama-server.exe'
-if (-not (Test-Path -LiteralPath $script:ServerExe)) {
-    $runtimeServer = Join-Path $script:RuntimeServerDir 'llama-server.exe'
-    if (Test-Path -LiteralPath $runtimeServer) { $script:ServerExe = $runtimeServer }
-}
-$script:ModelsDir = Join-Path $script:Root 'Modelos'
-$script:StatePath = Join-Path $script:Root 'llama_launcher.json'
-$script:CachePath = Join-Path $script:Root 'llama_launcher_cache.json'
-$script:LogDir = Join-Path $script:Root 'logs'
-$script:Hit = @{}
-$script:FootHit = @()
-$script:FrameOpen = $false
-$script:FrameExtent = -1
-$script:FramePrev = 0
-$script:LastTitle = $null
-$script:FxOk = $false
-$script:FxRec = $false
-$script:FxBlank = [System.ConsoleColor]::Black
-$script:StatusRow = -1
-$script:HeaderSysRow = -1
-$script:HeaderSysCount = 0
-$script:HdrClock = [System.Diagnostics.Stopwatch]::StartNew()
-$script:MouseOk = $false
-$script:LastClick = [datetime]::MinValue
-$script:Bench = @{}
-$script:ModelSortKey = 'nome'
-$script:ModelSortDesc = $false
-$script:ModelCategory = ''
-$script:BenchRunning = $false
-$script:BenchText = ''
-$script:GitHubRepo = 'OFraNath/llama-launcher'
-$script:GitHubFile = 'iniciar_llama.bat'
-$script:RemoteCommitSha = ''
-$script:RemoteCommitMessage = ''
-$script:RemoteCommitUrl = ''
-$script:LauncherVersion = ''
-$script:UpdateExitCode = 10
-$script:UpdateAvailable = $false
-$script:UpdateBytes = $null
-$script:ExitCode = 0
-$script:InstallTasks = @()
-$script:SetupArch = 'x64'
-$env:UV_PYTHON_INSTALL_DIR = $script:PythonDir
-$env:UV_CACHE_DIR = $script:UvCacheDir
-if ($env:PATH -notlike ($script:UvDir + ';*')) { $env:PATH = $script:UvDir + ';' + $env:PATH }
-
-# ---------------------------------------------------------------------------
-# Console helpers
-# ---------------------------------------------------------------------------
-function Get-UIWidth {
-    $w = 98
-    try { $w = [Console]::WindowWidth - 2 } catch { }
-    if ($w -lt 50) { $w = 50 }
-    if ($w -gt 110) { $w = 110 }
-    return $w
-}
-
-function Cut-Text {
-    param([string]$Text, [int]$Width)
-    if ($null -eq $Text) { $Text = '' }
-    if ($Width -le 0) { return '' }
-    if ($Text.Length -le $Width) { return $Text }
-    if ($Width -le 1) { return $Text.Substring(0, $Width) }
-    return $Text.Substring(0, $Width - 1) + [char]0x2026
-}
-
-function Wrap-Text {
-    param([string]$Text, [int]$Width)
-    if ($null -eq $Text) { return @('') }
-    if ($Width -lt 1) { return @('') }
-    $lines = New-Object System.Collections.ArrayList
-    foreach ($rawLine in ($Text -split "`r?`n")) {
-        $line = $rawLine.TrimEnd()
-        if ($line.Length -eq 0) {
-            [void]$lines.Add('')
-            continue
-        }
-        while ($line.Length -gt $Width) {
-            $limit = [Math]::Min($Width, $line.Length - 1)
-            $cut = $line.LastIndexOf([char]' ', $limit)
-            $minCut = [Math]::Max(1, [int][Math]::Floor($Width / 2))
-            if ($cut -lt $minCut) { $cut = $Width }
-            [void]$lines.Add($line.Substring(0, $cut).TrimEnd())
-            $line = $line.Substring($cut).TrimStart()
-        }
-        [void]$lines.Add($line)
+public class LlamaEvt { public int Kind; public string Key; public char Ch; public int X; public int Y; }
+public static class LlamaConsole {
+    [StructLayout(LayoutKind.Explicit)]
+    struct INPUT_RECORD {
+        [FieldOffset(0)]  public ushort EventType;
+        [FieldOffset(4)]  public int    bKeyDown;
+        [FieldOffset(8)]  public ushort wRepeatCount;
+        [FieldOffset(10)] public ushort wVirtualKeyCode;
+        [FieldOffset(12)] public ushort wVirtualScanCode;
+        [FieldOffset(14)] public ushort UnicodeChar;
+        [FieldOffset(16)] public uint   dwControlKeyState;
+        [FieldOffset(4)]  public short  MouseX;
+        [FieldOffset(6)]  public short  MouseY;
+        [FieldOffset(8)]  public uint   ButtonState;
+        [FieldOffset(12)] public uint   MouseCtrlState;
+        [FieldOffset(16)] public uint   EventFlags;
     }
-    return @($lines)
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GetStdHandle(int n);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetConsoleMode(IntPtr h, out uint m);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetConsoleMode(IntPtr h, uint m);
+    [DllImport("kernel32.dll", EntryPoint = "ReadConsoleInputW", SetLastError = true)]
+    static extern bool ReadConsoleInput(IntPtr h, out INPUT_RECORD r, uint len, out uint read);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNumberOfConsoleInputEvents(IntPtr h, out uint n);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+
+    static IntPtr hIn = GetStdHandle(-10);
+    static uint origMode;
+    static bool haveOrig = false;
+    static uint prevButtons = 0;
+
+    public static bool Enable() {
+        uint m;
+        if (!GetConsoleMode(hIn, out m)) return false;
+        if (!haveOrig) { origMode = m; haveOrig = true; }
+        uint n = (m | 0x0010u | 0x0080u) & ~0x0040u;
+        return SetConsoleMode(hIn, n);
+    }
+    public static void Disable() {
+        if (haveOrig) SetConsoleMode(hIn, origMode);
+    }
+    static LlamaEvt Conv(INPUT_RECORD r) {
+        if (r.EventType == 1) {
+            if (r.bKeyDown == 0) return null;
+            ushort vk = r.wVirtualKeyCode;
+            if (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x14 || vk == 0x90 || vk == 0x91) return null;
+            LlamaEvt e = new LlamaEvt();
+            e.Kind = 1; e.Key = ((ConsoleKey)vk).ToString(); e.Ch = (char)r.UnicodeChar;
+            return e;
+        }
+        if (r.EventType == 2) {
+            uint flags = r.EventFlags; uint b = r.ButtonState;
+            if ((flags & 4) != 0) {
+                short delta = unchecked((short)(b >> 16));
+                LlamaEvt w = new LlamaEvt();
+                w.Kind = (delta > 0) ? 4 : 5;
+                return w;
+            }
+            uint pressed = b & ~prevButtons;
+            prevButtons = b;
+            if ((flags & (1u | 8u)) != 0) return null;
+            LlamaEvt c = null;
+            if ((pressed & 1u) != 0) { c = new LlamaEvt(); c.Kind = 2; }
+            else if ((pressed & 2u) != 0) { c = new LlamaEvt(); c.Kind = 3; }
+            if (c != null) { c.X = r.MouseX; c.Y = r.MouseY; return c; }
+        }
+        return null;
+    }
+    public static LlamaEvt Read() {
+        while (true) {
+            INPUT_RECORD r; uint n;
+            if (!ReadConsoleInput(hIn, out r, 1, out n) || n == 0) return null;
+            LlamaEvt e = Conv(r);
+            if (e != null) return e;
+        }
+    }
+    public static LlamaEvt TryRead() {
+        uint cnt;
+        while (GetNumberOfConsoleInputEvents(hIn, out cnt) && cnt > 0) {
+            INPUT_RECORD r; uint n;
+            if (!ReadConsoleInput(hIn, out r, 1, out n) || n == 0) return null;
+            LlamaEvt e = Conv(r);
+            if (e != null) return e;
+        }
+        return null;
+    }
+    public static LlamaEvt ReadTimeout(int ms) {
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true) {
+            LlamaEvt e = TryRead();
+            if (e != null) return e;
+            long left = ms - sw.ElapsedMilliseconds;
+            if (left <= 0 || WaitForSingleObject(hIn, (uint)left) != 0) {
+                LlamaEvt t = new LlamaEvt();
+                t.Kind = 0;
+                return t;
+            }
+        }
+    }
 }
-
-function Fit-Text {
-    param([string]$Text, [int]$Width)
-    $t = Cut-Text $Text $Width
-    if ($t.Length -lt $Width) { $t = $t.PadRight($Width) }
-    return $t
-}
-
-function Initialize-Fx {
-    $script:FxOk = $false
-    $script:FxRec = $false
-    if ($env:LLAMA_NOFX -eq '1') { return }
-    $src = @'
-
-using System;
-using System.Runtime.InteropServices;
-using System.Threading;
 public static class LlamaFx {
     [StructLayout(LayoutKind.Sequential)] struct COORD { public short X; public short Y; }
     [StructLayout(LayoutKind.Sequential)] struct SMALL_RECT { public short Left; public short Top; public short Right; public short Bottom; }
@@ -430,16 +433,244 @@ public static class LlamaFx {
         WriteRows(fin, 0, H - 1);
     }
 }
-
+public static class LlamaNative {
+    [StructLayout(LayoutKind.Sequential)]
+    struct MEMORYSTATUSEX {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX buffer);
+    [StructLayout(LayoutKind.Sequential)]
+    struct NVML_MEMORY {
+        public ulong total;
+        public ulong free;
+        public ulong used;
+    }
+    [DllImport("nvml.dll")] static extern int nvmlInit_v2();
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetCount_v2(out uint count);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr device);
+    [DllImport("nvml.dll", CharSet = CharSet.Ansi)] static extern int nvmlDeviceGetName(IntPtr device, StringBuilder name, uint length);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetMemoryInfo(IntPtr device, ref NVML_MEMORY memory);
+    [DllImport("nvml.dll", CharSet = CharSet.Ansi)] static extern int nvmlDeviceGetDriverVersion(IntPtr device, StringBuilder version, uint length);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetCudaComputeCapability(IntPtr device, out int major, out int minor);
+    static readonly object nvmlLock = new object();
+    static bool nvmlTried;
+    static bool nvmlReady;
+    static bool EnsureNvml() {
+        lock (nvmlLock) {
+            if (nvmlTried) return nvmlReady;
+            nvmlTried = true;
+            try { nvmlReady = nvmlInit_v2() == 0; } catch { nvmlReady = false; }
+            return nvmlReady;
+        }
+    }
+    public static ulong[] GetMemoryInfo() {
+        MEMORYSTATUSEX memory = new MEMORYSTATUSEX();
+        memory.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        if (!GlobalMemoryStatusEx(ref memory)) return null;
+        return new ulong[] { memory.ullTotalPhys / 1048576UL, memory.ullAvailPhys / 1048576UL };
+    }
+    public static string[] GetGpuInfo() {
+        if (!EnsureNvml()) return null;
+        uint count = 0;
+        if (nvmlDeviceGetCount_v2(out count) != 0 || count == 0) return null;
+        IntPtr device = IntPtr.Zero;
+        if (nvmlDeviceGetHandleByIndex_v2(0, out device) != 0) return null;
+        StringBuilder name = new StringBuilder(256);
+        if (nvmlDeviceGetName(device, name, (uint)name.Capacity) != 0) return null;
+        NVML_MEMORY memory = new NVML_MEMORY();
+        if (nvmlDeviceGetMemoryInfo(device, ref memory) != 0) return null;
+        StringBuilder driver = new StringBuilder(256);
+        nvmlDeviceGetDriverVersion(device, driver, (uint)driver.Capacity);
+        int major = 0;
+        int minor = 0;
+        nvmlDeviceGetCudaComputeCapability(device, out major, out minor);
+        double cap = major + (minor / 10.0);
+        return new string[] {
+            name.ToString(),
+            (memory.total / 1048576UL).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            (memory.free / 1048576UL).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            cap.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            driver.ToString()
+        };
+    }
+}
 '@
+    $rootDir = $env:LLAMA_ROOT
+    if ([string]::IsNullOrWhiteSpace($rootDir)) {
+        if ($PSCommandPath) { $rootDir = Split-Path -Parent $PSCommandPath } else { $rootDir = (Get-Location).Path }
+    }
+    $runtimeDir = Join-Path $rootDir.TrimEnd('\') 'runtime'
+    $dllPath = ''
     try {
-        if (-not ('LlamaFx' -as [type])) {
+        $shaAlg = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hashBytes = $shaAlg.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($src))
+        } finally { $shaAlg.Dispose() }
+        $hash = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+        if ($hash) { $dllPath = Join-Path $runtimeDir ('llama-launcher-' + $hash + '.dll') }
+    } catch { $dllPath = '' }
+    if ($dllPath -and (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+        try { Add-Type -Path $dllPath -ErrorAction Stop } catch { }
+    }
+    if (-not ('LlamaLauncherJob' -as [type])) {
+        $compiled = $false
+        if ($dllPath) {
+            try {
+                if (-not (Test-Path -LiteralPath $runtimeDir)) { New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null }
+                Add-Type -TypeDefinition $src -Language CSharp -OutputAssembly $dllPath -ErrorAction Stop
+                $compiled = $true
+            } catch { }
+        }
+        if ($compiled -and $dllPath -and (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+            try { Add-Type -Path $dllPath -ErrorAction Stop } catch { }
+        }
+        if (-not ('LlamaLauncherJob' -as [type])) {
             Add-Type -TypeDefinition $src -Language CSharp -ErrorAction Stop
         }
-        $script:FxOk = $true
-    } catch { $script:FxOk = $false }
+    }
+    return [bool]('LlamaLauncherJob' -as [type])
+}
+$null = Initialize-NativeAssembly
+try {
+    $parentPid = [LlamaLauncherJob]::GetParentProcessId($PID)
+    if ($parentPid -le 0) { throw 'Não foi possível ativar o encerramento automático dos processos.' }
+    if (-not [LlamaLauncherJob]::Start($parentPid)) { throw 'Não foi possível ativar o encerramento automático dos processos.' }
+} catch {
+    Write-Host ('Falha ao configurar o encerramento automático: ' + $_.Exception.Message) -ForegroundColor Red
+    exit 1
+}
+$script:Root = $env:LLAMA_ROOT
+if ([string]::IsNullOrWhiteSpace($script:Root)) { $script:Root = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { (Get-Location).Path } }
+$script:Root = $script:Root.TrimEnd('\')
+$script:RuntimeDir = Join-Path $script:Root 'runtime'
+$script:RuntimeServerDir = Join-Path $script:RuntimeDir 'llama-server'
+$script:UvDir = Join-Path $script:RuntimeDir 'uv'
+$script:PythonDir = Join-Path $script:RuntimeDir 'python'
+$script:UvCacheDir = Join-Path $script:RuntimeDir 'uv-cache'
+$script:SetupDir = Join-Path $script:RuntimeDir 'setup'
+$script:ServerExe = Join-Path $script:Root 'llama-server.exe'
+if (-not (Test-Path -LiteralPath $script:ServerExe)) {
+    $runtimeServer = Join-Path $script:RuntimeServerDir 'llama-server.exe'
+    if (Test-Path -LiteralPath $runtimeServer) { $script:ServerExe = $runtimeServer }
+}
+$script:ModelsDir = Join-Path $script:Root 'Modelos'
+$script:StatePath = Join-Path $script:Root 'llama_launcher.json'
+$script:CachePath = Join-Path $script:Root 'llama_launcher_cache.json'
+$script:LogDir = Join-Path $script:Root 'logs'
+$script:Hit = @{}
+$script:FootHit = @()
+$script:FrameOpen = $false
+$script:FrameExtent = -1
+$script:FramePrev = 0
+$script:LastTitle = $null
+$script:FxOk = $false
+$script:FxRec = $false
+$script:FxBlank = [System.ConsoleColor]::Black
+$script:StatusRow = -1
+$script:HeaderSysRow = -1
+$script:HeaderSysCount = 0
+$script:HdrClock = [System.Diagnostics.Stopwatch]::StartNew()
+$script:MouseOk = $false
+$script:LastClick = [datetime]::MinValue
+$script:Bench = @{}
+$script:ModelSortKey = 'nome'
+$script:ModelSortDesc = $false
+$script:ModelCategory = ''
+$script:BenchRunning = $false
+$script:BenchText = ''
+$script:GitHubRepo = 'OFraNath/llama-launcher'
+$script:GitHubFile = 'iniciar_llama.bat'
+$script:RemoteCommitSha = ''
+$script:RemoteCommitMessage = ''
+$script:RemoteCommitUrl = ''
+$script:LauncherVersion = ''
+$script:UpdateExitCode = 10
+$script:UpdateAvailable = $false
+$script:UpdateBytes = $null
+$script:ExitCode = 0
+$script:InstallTasks = @()
+$script:HwWatcher = $null
+$script:NvidiaSmiPathCache = $null
+$script:ServerTestCache = @{}
+$script:ServerHelpKey = ''
+$script:SetupPythonInfoCache = $null
+$script:SetupPythonInfoKey = ''
+$script:UvPathCache = ''
+$script:PythonDepsCacheKey = ''
+$script:PythonDepsCacheOk = $false
+$script:UpdatePs = $null
+$script:UpdateHandle = $null
+$script:SetupArch = 'x64'
+$env:UV_PYTHON_INSTALL_DIR = $script:PythonDir
+$env:UV_CACHE_DIR = $script:UvCacheDir
+if ($env:PATH -notlike ($script:UvDir + ';*')) { $env:PATH = $script:UvDir + ';' + $env:PATH }
+
+# ---------------------------------------------------------------------------
+# Console helpers
+# ---------------------------------------------------------------------------
+function Get-UIWidth {
+    $w = 98
+    try { $w = [Console]::WindowWidth - 2 } catch { }
+    if ($w -lt 50) { $w = 50 }
+    if ($w -gt 110) { $w = 110 }
+    return $w
 }
 
+function Cut-Text {
+    param([string]$Text, [int]$Width)
+    if ($null -eq $Text) { $Text = '' }
+    if ($Width -le 0) { return '' }
+    if ($Text.Length -le $Width) { return $Text }
+    if ($Width -le 1) { return $Text.Substring(0, $Width) }
+    return $Text.Substring(0, $Width - 1) + [char]0x2026
+}
+
+function Wrap-Text {
+    param([string]$Text, [int]$Width)
+    if ($null -eq $Text) { return @('') }
+    if ($Width -lt 1) { return @('') }
+    $lines = New-Object System.Collections.ArrayList
+    foreach ($rawLine in ($Text -split "`r?`n")) {
+        $line = $rawLine.TrimEnd()
+        if ($line.Length -eq 0) {
+            [void]$lines.Add('')
+            continue
+        }
+        while ($line.Length -gt $Width) {
+            $limit = [Math]::Min($Width, $line.Length - 1)
+            $cut = $line.LastIndexOf([char]' ', $limit)
+            $minCut = [Math]::Max(1, [int][Math]::Floor($Width / 2))
+            if ($cut -lt $minCut) { $cut = $Width }
+            [void]$lines.Add($line.Substring(0, $cut).TrimEnd())
+            $line = $line.Substring($cut).TrimStart()
+        }
+        [void]$lines.Add($line)
+    }
+    return @($lines)
+}
+
+function Fit-Text {
+    param([string]$Text, [int]$Width)
+    $t = Cut-Text $Text $Width
+    if ($t.Length -lt $Width) { $t = $t.PadRight($Width) }
+    return $t
+}
+
+function Initialize-Fx {
+    $script:FxOk = $false
+    $script:FxRec = $false
+    if ($env:LLAMA_NOFX -eq '1') { return }
+    $script:FxOk = [bool]('LlamaFx' -as [type])
+}
 function Start-FxTransition {
     param([bool]$FadeOut = $true)
     try {
@@ -571,21 +802,20 @@ function Get-HeaderSysText {
 function Update-HeaderMemory {
     if ([int]$script:HeaderSysRow -lt 0) { return }
     try {
-        $gpu = Get-GpuInfo
-        if ($gpu.Ok -or -not ($script:Gpu -and $script:Gpu.Ok)) { $script:Gpu = $gpu }
-        $mem = Get-MemInfo
-        if ($mem.TotalMB -gt 0) { $script:Mem = $mem }
         $w = Get-UIWidth
         $lines = @(Wrap-Text (Get-HeaderSysText) ($w - 3))
         if ($lines.Count -ne [int]$script:HeaderSysCount) { return }
+        $sb = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($i -gt 0) { [void]$sb.Append("`r`n") }
+            [void]$sb.Append(('  ' + $lines[$i]).PadRight($w))
+        }
         $l = [Console]::CursorLeft
         $t = [Console]::CursorTop
         $fg = [Console]::ForegroundColor
         [Console]::ForegroundColor = [ConsoleColor]::DarkGray
-        for ($i = 0; $i -lt $lines.Count; $i++) {
-            [Console]::SetCursorPosition(0, [int]$script:HeaderSysRow + $i)
-            [Console]::Write(('  ' + $lines[$i]).PadRight($w))
-        }
+        [Console]::SetCursorPosition(0, [int]$script:HeaderSysRow)
+        [Console]::Write($sb.ToString())
         [Console]::ForegroundColor = $fg
         [Console]::SetCursorPosition($l, $t)
     } catch { }
@@ -624,6 +854,36 @@ function Write-Row {
     }
 }
 
+function Write-RowAt {
+    param([int]$Top, [string]$Text, [bool]$Selected, [string]$Color = 'Gray')
+    if ($Top -lt 0) { return }
+    $w = Get-UIWidth
+    $line = Fit-Text $Text $w
+    $l = 0
+    $t = 0
+    $fg = [Console]::ForegroundColor
+    $bg = [Console]::BackgroundColor
+    try {
+        $l = [int][Console]::CursorLeft
+        $t = [int][Console]::CursorTop
+        [Console]::SetCursorPosition(0, $Top)
+        if ($Selected) {
+            [Console]::ForegroundColor = [ConsoleColor]::White
+            [Console]::BackgroundColor = [ConsoleColor]::DarkCyan
+        } else {
+            [Console]::ForegroundColor = [System.ConsoleColor]$Color
+            [Console]::BackgroundColor = $bg
+        }
+        [Console]::Write($line)
+    } catch { } finally {
+        try {
+            [Console]::ForegroundColor = $fg
+            [Console]::BackgroundColor = $bg
+            [Console]::SetCursorPosition($l, $t)
+        } catch { }
+    }
+}
+
 function Write-Footer {
     param([string]$Text, [int[]]$Pad = @())
     $map = @{ 'Enter' = 'Enter'; 'Esc' = 'Escape'; '←→' = 'RightArrow'; 'L' = 'L'; 'E' = 'E'; 'R' = 'R'; 'A' = 'A'; 'Q' = 'Q'; 'N' = 'N'; 'T' = 'T'; 'P' = 'P' }
@@ -637,9 +897,10 @@ function Write-Footer {
     }
     $sep = 3
     if (($sum + (($parts.Count - 1) * 3)) -gt $w -and ($sum + (($parts.Count - 1) * 1)) -le $w) { $sep = 1 }
-    $y = [int][Console]::CursorTop
+    $y = 0
+    try { $y = [int][Console]::CursorTop } catch { }
     $x = 0
-    $hits = @()
+    $hits = New-Object 'System.Collections.Generic.List[object]'
     for ($i = 0; $i -lt $parts.Count; $i++) {
         $part = $parts[$i]
         $lead = ''; $tok = ''; $rest = ''
@@ -677,7 +938,7 @@ function Write-Footer {
                 $x += $btn.Length
                 Write-Host $rest -NoNewline -ForegroundColor Gray
                 $x += $rest.Length
-                $hits += [pscustomobject]@{ Y = $y; X1 = $x1; X2 = ($x - 1); Key = [string]$map[$tok] }
+                [void]$hits.Add([pscustomobject]@{ Y = $y; X1 = $x1; X2 = ($x - 1); Key = [string]$map[$tok] })
             } else {
                 Write-Host $tok -NoNewline -ForegroundColor Cyan
                 Write-Host $rest -NoNewline -ForegroundColor DarkGray
@@ -696,124 +957,17 @@ function Write-Footer {
         }
     }
     Write-Host ''
-    $script:FootHit = $hits
+    $script:FootHit = $hits.ToArray()
 }
 
 # ---------------------------------------------------------------------------
 # Mouse (Win32 console input)
 # ---------------------------------------------------------------------------
 function Initialize-Mouse {
-    $src = @'
-using System;
-using System.Runtime.InteropServices;
-public class LlamaEvt { public int Kind; public string Key; public char Ch; public int X; public int Y; }
-public static class LlamaConsole {
-    [StructLayout(LayoutKind.Explicit)]
-    struct INPUT_RECORD {
-        [FieldOffset(0)]  public ushort EventType;
-        [FieldOffset(4)]  public int    bKeyDown;
-        [FieldOffset(8)]  public ushort wRepeatCount;
-        [FieldOffset(10)] public ushort wVirtualKeyCode;
-        [FieldOffset(12)] public ushort wVirtualScanCode;
-        [FieldOffset(14)] public ushort UnicodeChar;
-        [FieldOffset(16)] public uint   dwControlKeyState;
-        [FieldOffset(4)]  public short  MouseX;
-        [FieldOffset(6)]  public short  MouseY;
-        [FieldOffset(8)]  public uint   ButtonState;
-        [FieldOffset(12)] public uint   MouseCtrlState;
-        [FieldOffset(16)] public uint   EventFlags;
-    }
-    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GetStdHandle(int n);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetConsoleMode(IntPtr h, out uint m);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetConsoleMode(IntPtr h, uint m);
-    [DllImport("kernel32.dll", EntryPoint = "ReadConsoleInputW", SetLastError = true)]
-    static extern bool ReadConsoleInput(IntPtr h, out INPUT_RECORD r, uint len, out uint read);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNumberOfConsoleInputEvents(IntPtr h, out uint n);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
-
-    static IntPtr hIn = GetStdHandle(-10);
-    static uint origMode;
-    static bool haveOrig = false;
-    static uint prevButtons = 0;
-
-    public static bool Enable() {
-        uint m;
-        if (!GetConsoleMode(hIn, out m)) return false;
-        if (!haveOrig) { origMode = m; haveOrig = true; }
-        uint n = (m | 0x0010u | 0x0080u) & ~0x0040u;
-        return SetConsoleMode(hIn, n);
-    }
-    public static void Disable() {
-        if (haveOrig) SetConsoleMode(hIn, origMode);
-    }
-    static LlamaEvt Conv(INPUT_RECORD r) {
-        if (r.EventType == 1) {
-            if (r.bKeyDown == 0) return null;
-            ushort vk = r.wVirtualKeyCode;
-            if (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x14 || vk == 0x90 || vk == 0x91) return null;
-            LlamaEvt e = new LlamaEvt();
-            e.Kind = 1; e.Key = ((ConsoleKey)vk).ToString(); e.Ch = (char)r.UnicodeChar;
-            return e;
-        }
-        if (r.EventType == 2) {
-            uint flags = r.EventFlags; uint b = r.ButtonState;
-            if ((flags & 4) != 0) {
-                short delta = unchecked((short)(b >> 16));
-                LlamaEvt w = new LlamaEvt();
-                w.Kind = (delta > 0) ? 4 : 5;
-                return w;
-            }
-            uint pressed = b & ~prevButtons;
-            prevButtons = b;
-            if ((flags & (1u | 2u | 8u)) != 0) return null;
-            LlamaEvt c = null;
-            if ((pressed & 1u) != 0) { c = new LlamaEvt(); c.Kind = 2; }
-            else if ((pressed & 2u) != 0) { c = new LlamaEvt(); c.Kind = 3; }
-            if (c != null) { c.X = r.MouseX; c.Y = r.MouseY; return c; }
-        }
-        return null;
-    }
-    public static LlamaEvt Read() {
-        while (true) {
-            INPUT_RECORD r; uint n;
-            if (!ReadConsoleInput(hIn, out r, 1, out n) || n == 0) return null;
-            LlamaEvt e = Conv(r);
-            if (e != null) return e;
-        }
-    }
-    public static LlamaEvt TryRead() {
-        uint cnt;
-        while (GetNumberOfConsoleInputEvents(hIn, out cnt) && cnt > 0) {
-            INPUT_RECORD r; uint n;
-            if (!ReadConsoleInput(hIn, out r, 1, out n) || n == 0) return null;
-            LlamaEvt e = Conv(r);
-            if (e != null) return e;
-        }
-        return null;
-    }
-    public static LlamaEvt ReadTimeout(int ms) {
-        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-        while (true) {
-            LlamaEvt e = TryRead();
-            if (e != null) return e;
-            long left = ms - sw.ElapsedMilliseconds;
-            if (left <= 0 || WaitForSingleObject(hIn, (uint)left) != 0) {
-                LlamaEvt t = new LlamaEvt();
-                t.Kind = 0;
-                return t;
-            }
-        }
-    }
-}
-'@
     try {
-        if (-not ('LlamaConsole' -as [type])) {
-            Add-Type -TypeDefinition $src -Language CSharp -ErrorAction Stop
-        }
         $script:MouseOk = [bool][LlamaConsole]::Enable()
     } catch { $script:MouseOk = $false }
 }
-
 function Enable-Mouse  { if ($script:MouseOk) { try { [void][LlamaConsole]::Enable() } catch { } } }
 function Disable-Mouse { if ($script:MouseOk) { try { [LlamaConsole]::Disable() } catch { } } }
 
@@ -858,9 +1012,6 @@ function Read-KeyCore {
         if ($e.Kind -eq 4) { return (New-KeyObj 'UpArrow') }
         if ($e.Kind -eq 5) { return (New-KeyObj 'DownArrow') }
         if ($e.Kind -eq 2 -or $e.Kind -eq 3) {
-            $now = [datetime]::UtcNow
-            if (($now - $script:LastClick).TotalMilliseconds -lt 300) { continue }
-            $script:LastClick = $now
             if ($e.Kind -eq 2) {
                 foreach ($b in @($script:FootHit)) {
                     if ([int]$e.Y -eq $b.Y -and [int]$e.X -ge $b.X1 -and [int]$e.X -le $b.X2) {
@@ -880,6 +1031,7 @@ function Read-Key {
     while ($true) {
         if ([int]$script:HeaderSysRow -lt 0) { return (Read-KeyCore) }
         if ($script:HdrClock.ElapsedMilliseconds -ge 2500) {
+            Sync-HardwareState
             Update-HeaderMemory
             $script:HdrClock.Restart()
         }
@@ -913,43 +1065,74 @@ function Initialize-Console {
 # Hardware / environment
 # ---------------------------------------------------------------------------
 function Get-NvidiaSmiPath {
+    if ($null -ne $script:NvidiaSmiPathCache) { return [string]$script:NvidiaSmiPathCache }
+    $result = ''
     $cmd = Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue
     if (-not $cmd) { $cmd = Get-Command 'nvidia-smi' -ErrorAction SilentlyContinue }
     if ($cmd) {
-        if ($cmd.Source) { return [string]$cmd.Source }
-        if ($cmd.Path) { return [string]$cmd.Path }
+        if ($cmd.Source) { $result = [string]$cmd.Source }
+        elseif ($cmd.Path) { $result = [string]$cmd.Path }
     }
-    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
-    if ($programFiles) {
-        $candidate = Join-Path $programFiles 'NVIDIA Corporation\NVSMI\nvidia-smi.exe'
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    if (-not $result) {
+        $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+        if ($programFiles) {
+            $candidate = Join-Path $programFiles 'NVIDIA Corporation\NVSMI\nvidia-smi.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $result = $candidate }
+        }
     }
-    $programFiles86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
-    if ($programFiles86) {
-        $candidate = Join-Path $programFiles86 'NVIDIA Corporation\NVSMI\nvidia-smi.exe'
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    if (-not $result) {
+        $programFiles86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+        if ($programFiles86) {
+            $candidate = Join-Path $programFiles86 'NVIDIA Corporation\NVSMI\nvidia-smi.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $result = $candidate }
+        }
     }
-    return ''
+    $script:NvidiaSmiPathCache = $result
+    return $result
 }
 
 function Get-GpuInfo {
-    $r = [ordered]@{ Name = 'GPU não detectada'; TotalMB = 0; FreeMB = 0; ComputeCap = 0.0; Ok = $false }
+    $r = [ordered]@{ Name = 'GPU não detectada'; TotalMB = 0; FreeMB = 0; ComputeCap = 0.0; DriverVersion = $null; Ok = $false }
+    try {
+        $g = [LlamaNative]::GetGpuInfo()
+        if ($g -and @($g).Count -ge 3) {
+            $r.Name = [string]$g[0]
+            $r.TotalMB = [int][double]::Parse([string]$g[1], [Globalization.CultureInfo]::InvariantCulture)
+            $r.FreeMB = [int][double]::Parse([string]$g[2], [Globalization.CultureInfo]::InvariantCulture)
+            try { $r.ComputeCap = [double]::Parse([string]$g[3], [Globalization.CultureInfo]::InvariantCulture) } catch { }
+            $dv = [string]$g[4]
+            if ($dv -match '^\d+\.\d+(\.\d+)?') { try { $r.DriverVersion = [version]$Matches[0] } catch { } }
+            $r.Ok = $true
+            return [pscustomobject]$r
+        }
+    } catch { }
     $nvidiaSmi = Get-NvidiaSmiPath
     if (-not $nvidiaSmi) { return [pscustomobject]$r }
     try {
-        $out = & $nvidiaSmi --query-gpu=name,memory.total,memory.free,compute_cap --format=csv,noheader,nounits 2>$null
-        if ($LASTEXITCODE -ne 0 -or -not $out) {
-            $out = & $nvidiaSmi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits 2>$null
+        $out = & $nvidiaSmi --query-gpu=name,memory.total,memory.free,compute_cap,driver_version --format=csv,noheader,nounits 2>$null
+        $driverIdx = 4
+        $capIdx = 3
+        $line = ''
+        if ($LASTEXITCODE -eq 0 -and $out) { $line = [string]@($out)[0] }
+        if (($line -split ',').Count -lt 5) {
+            $out = & $nvidiaSmi --query-gpu=name,memory.total,memory.free,driver_version --format=csv,noheader,nounits 2>$null
+            $driverIdx = 3
+            $capIdx = -1
+            $line = ''
+            if ($LASTEXITCODE -eq 0 -and $out) { $line = [string]@($out)[0] }
         }
-        if ($LASTEXITCODE -eq 0 -and $out) {
-            $line = @($out)[0]
+        if ($line) {
             $p = $line -split ','
             if ($p.Count -ge 3) {
                 $r.Name = $p[0].Trim()
                 $r.TotalMB = [int]([double]::Parse($p[1].Trim(), [Globalization.CultureInfo]::InvariantCulture))
                 $r.FreeMB = [int]([double]::Parse($p[2].Trim(), [Globalization.CultureInfo]::InvariantCulture))
-                if ($p.Count -ge 4 -and $p[3].Trim() -match '^\d+\.\d+$') {
-                    $r.ComputeCap = [double]::Parse($p[3].Trim(), [Globalization.CultureInfo]::InvariantCulture)
+                if ($capIdx -ge 0 -and $p.Count -gt $capIdx -and $p[$capIdx].Trim() -match '^\d+(\.\d+)?$') {
+                    $r.ComputeCap = [double]::Parse($p[$capIdx].Trim(), [Globalization.CultureInfo]::InvariantCulture)
+                }
+                if ($p.Count -gt $driverIdx) {
+                    $dv = $p[$driverIdx].Trim()
+                    if ($dv -match '^\d+\.\d+(\.\d+)?') { try { $r.DriverVersion = [version]$Matches[0] } catch { } }
                 }
                 $r.Ok = $true
             }
@@ -959,6 +1142,15 @@ function Get-GpuInfo {
 }
 
 function Get-MemInfo {
+    try {
+        $m = [LlamaNative]::GetMemoryInfo()
+        if ($m -and [uint64]$m[0] -gt 0) {
+            return [pscustomobject]@{
+                TotalMB = [int]$m[0]
+                FreeMB  = [int]$m[1]
+            }
+        }
+    } catch { }
     try {
         $os = Get-CimInstance Win32_OperatingSystem
         return [pscustomobject]@{
@@ -973,6 +1165,124 @@ function Get-MemInfo {
 function Update-Hardware {
     $script:Gpu = Get-GpuInfo
     $script:Mem = Get-MemInfo
+}
+
+function Start-HardwareWatcher {
+    if ($script:HwWatcher) { return $script:HwWatcher }
+    $state = [hashtable]::Synchronized(@{ Stop = $false; GpuOk = $false; GpuName = ''; GpuTotalMB = 0; GpuFreeMB = 0; GpuComputeCap = 0.0; GpuDriverVersion = ''; MemTotalMB = 0; MemFreeMB = 0 })
+    if ($script:Gpu -and $script:Gpu.Ok) {
+        $state.GpuOk = $true
+        $state.GpuName = [string]$script:Gpu.Name
+        $state.GpuTotalMB = [int]$script:Gpu.TotalMB
+        $state.GpuFreeMB = [int]$script:Gpu.FreeMB
+        $state.GpuComputeCap = [double]$script:Gpu.ComputeCap
+        if ($script:Gpu.DriverVersion) { $state.GpuDriverVersion = [string]$script:Gpu.DriverVersion }
+    }
+    if ($script:Mem -and [int]$script:Mem.TotalMB -gt 0) {
+        $state.MemTotalMB = [int]$script:Mem.TotalMB
+        $state.MemFreeMB = [int]$script:Mem.FreeMB
+    }
+    $smi = Get-NvidiaSmiPath
+    $ps = $null
+    $handle = $null
+    try {
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({
+            param($State, $Smi)
+            $culture = [Globalization.CultureInfo]::InvariantCulture
+            while (-not $State.Stop) {
+                try {
+                    $gpuOk = $false
+                    $name = ''
+                    $total = 0
+                    $free = 0
+                    $cap = 0.0
+                    $driver = ''
+                    try {
+                        $g = [LlamaNative]::GetGpuInfo()
+                        if ($g -and @($g).Count -ge 3) {
+                            $name = [string]$g[0]
+                            $total = [int][double]::Parse([string]$g[1], $culture)
+                            $free = [int][double]::Parse([string]$g[2], $culture)
+                            $cap = [double]::Parse([string]$g[3], $culture)
+                            $driver = [string]$g[4]
+                            $gpuOk = $true
+                        }
+                    } catch { }
+                    if (-not $gpuOk -and $Smi) {
+                        try {
+                            $o = & $Smi --query-gpu=name,memory.total,memory.free,compute_cap,driver_version --format=csv,noheader,nounits 2>$null
+                            $p = $null
+                            if ($LASTEXITCODE -eq 0 -and $o) { $p = ([string]@($o)[0]) -split ',' }
+                            if ($p -and $p.Count -ge 3) {
+                                $name = $p[0].Trim()
+                                $total = [int][double]::Parse($p[1].Trim(), $culture)
+                                $free = [int][double]::Parse($p[2].Trim(), $culture)
+                                if ($p.Count -ge 5 -and $p[3].Trim() -match '^\d+(\.\d+)?$') { $cap = [double]::Parse($p[3].Trim(), $culture) }
+                                if ($p.Count -ge 5) { $driver = $p[4].Trim() }
+                                $gpuOk = $true
+                            }
+                        } catch { }
+                    }
+                    if ($gpuOk) {
+                        $State.GpuOk = $true
+                        $State.GpuName = $name
+                        $State.GpuTotalMB = $total
+                        $State.GpuFreeMB = $free
+                        $State.GpuComputeCap = $cap
+                        $State.GpuDriverVersion = $driver
+                    }
+                    $memOk = $false
+                    try {
+                        $m = [LlamaNative]::GetMemoryInfo()
+                        if ($m -and [uint64]$m[0] -gt 0) {
+                            $State.MemTotalMB = [int]$m[0]
+                            $State.MemFreeMB = [int]$m[1]
+                            $memOk = $true
+                        }
+                    } catch { }
+                    if (-not $memOk) {
+                        try {
+                            $os = Get-CimInstance Win32_OperatingSystem
+                            if ($os) {
+                                $State.MemTotalMB = [int]($os.TotalVisibleMemorySize / 1024)
+                                $State.MemFreeMB = [int]($os.FreePhysicalMemory / 1024)
+                            }
+                        } catch { }
+                    }
+                } catch { }
+                Start-Sleep -Milliseconds 2500
+            }
+        }).AddArgument($state).AddArgument($smi)
+        $handle = $ps.BeginInvoke()
+    } catch { }
+    $script:HwWatcher = [pscustomobject]@{ Ps = $ps; Handle = $handle; State = $state }
+    return $script:HwWatcher
+}
+
+function Stop-HardwareWatcher {
+    param($Watcher = $script:HwWatcher)
+    if (-not $Watcher) { return }
+    try { $Watcher.State.Stop = $true } catch { }
+    try { if ($Watcher.Handle) { [void]$Watcher.Handle.AsyncWaitHandle.WaitOne(1000) } } catch { }
+    try { if ($Watcher.Ps) { $Watcher.Ps.Dispose() } } catch { }
+    if ($script:HwWatcher -eq $Watcher) { $script:HwWatcher = $null }
+}
+
+function Sync-HardwareState {
+    $watcher = $script:HwWatcher
+    if (-not $watcher -or -not $watcher.State) { return }
+    $s = $watcher.State
+    try {
+        if ($s.GpuOk) {
+            $dv = $null
+            if ($s.GpuDriverVersion -and ([string]$s.GpuDriverVersion -match '^\d+\.\d+(\.\d+)?')) { try { $dv = [version]$Matches[0] } catch { } }
+            $script:Gpu = [pscustomobject]@{ Name = [string]$s.GpuName; TotalMB = [int]$s.GpuTotalMB; FreeMB = [int]$s.GpuFreeMB; ComputeCap = [double]$s.GpuComputeCap; DriverVersion = $dv; Ok = $true }
+        }
+        if ([int]$s.MemTotalMB -gt 0) {
+            $script:Mem = [pscustomobject]@{ TotalMB = [int]$s.MemTotalMB; FreeMB = [int]$s.MemFreeMB }
+        }
+    } catch { }
 }
 
 function Read-JsonFile {
@@ -1324,6 +1634,16 @@ function Get-Models {
     $all = @(Get-ChildItem -LiteralPath $script:ModelsDir -Recurse -File -Filter '*.gguf' -ErrorAction SilentlyContinue)
     $mmAll = @($all | Where-Object { $_.Name -match '(?i)^mmproj' })
     $mtpAll = @($all | Where-Object { $_.Name -match '(?i)^mtp-' })
+    $mmByDir = @{}
+    foreach ($mmFile in $mmAll) {
+        $mmExisting = $mmByDir[$mmFile.DirectoryName]
+        if (-not $mmExisting -or [int64]$mmFile.Length -gt [int64]$mmExisting.Length) { $mmByDir[$mmFile.DirectoryName] = $mmFile }
+    }
+    $mtpByDir = @{}
+    foreach ($mtpFile in $mtpAll) {
+        $mtpExisting = $mtpByDir[$mtpFile.DirectoryName]
+        if (-not $mtpExisting -or [int64]$mtpFile.Length -gt [int64]$mtpExisting.Length) { $mtpByDir[$mtpFile.DirectoryName] = $mtpFile }
+    }
     $mains = @($all | Where-Object {
         $_.Name -notmatch '(?i)^mmproj' -and
         $_.Name -notmatch '(?i)^mtp-' -and
@@ -1341,6 +1661,7 @@ function Get-Models {
 
     $newCache = New-Object System.Collections.ArrayList
     $models = New-Object System.Collections.ArrayList
+    $cacheDirty = ($cacheMap.Count -ne $mains.Count)
 
     foreach ($f in $mains) {
         $entry = $cacheMap[$f.FullName]
@@ -1349,16 +1670,12 @@ function Get-Models {
         if ($entry -and $entry.meta -and [int64]$entry.length -eq $f.Length -and [int64]$entry.mtime -eq $mtime) {
             $meta = $entry.meta
         } else {
+            $cacheDirty = $true
             $meta = Read-GGUF-Meta $f.FullName
         }
 
-        $mm = @($mmAll | Where-Object { $_.DirectoryName -eq $f.DirectoryName } | Sort-Object Length -Descending)
-        $mmproj = $null
-        if ($mm.Count -gt 0) { $mmproj = $mm[0] }
-
-        $mt = @($mtpAll | Where-Object { $_.DirectoryName -eq $f.DirectoryName } | Sort-Object Length -Descending)
-        $mtp = $null
-        if ($mt.Count -gt 0) { $mtp = $mt[0] }
+        $mmproj = $mmByDir[$f.DirectoryName]
+        $mtp = $mtpByDir[$f.DirectoryName]
 
         $base = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
         $display = $base
@@ -1399,9 +1716,11 @@ function Get-Models {
         })
     }
 
-    try {
-        [pscustomobject]@{ models = @($newCache) } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:CachePath -Encoding UTF8
-    } catch { }
+    if ($cacheDirty) {
+        try {
+            [pscustomobject]@{ models = @($newCache) } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:CachePath -Encoding UTF8
+        } catch { }
+    }
 
     return @($models | Sort-Object Display, Path)
 }
@@ -1464,15 +1783,21 @@ function Get-KvBytesPerToken {
     }
     $sumK = 0.0
     $sumV = 0.0
-    for ($i = 0; $i -lt $layers; $i++) {
-        $h = 0
-        if ($heads.Count -gt 0) {
-            if ($i -lt $heads.Count) { $h = [int]$heads[$i] } else { $h = [int]$heads[$heads.Count - 1] }
-        }
-        if ($h -le 0) { $h = $headCount }
+    if ($heads.Count -le 1) {
+        $h = $headCount
+        if ($heads.Count -eq 1 -and [int]$heads[0] -gt 0) { $h = [int]$heads[0] }
         if ($h -le 0) { $h = 8 }
-        $sumK += $h * $headDimK
-        $sumV += $h * $headDimV
+        $sumK = $layers * $h * $headDimK
+        $sumV = $layers * $h * $headDimV
+    } else {
+        for ($i = 0; $i -lt $layers; $i++) {
+            $h = 0
+            if ($i -lt $heads.Count) { $h = [int]$heads[$i] } else { $h = [int]$heads[$heads.Count - 1] }
+            if ($h -le 0) { $h = $headCount }
+            if ($h -le 0) { $h = 8 }
+            $sumK += $h * $headDimK
+            $sumV += $h * $headDimV
+        }
     }
     $bytes = ($sumK * (Get-BytesPerElement $Ctk)) + ($sumV * (Get-BytesPerElement $Ctv))
     return ($bytes * 1.03)
@@ -2220,18 +2545,26 @@ function Get-HostLabel {
 # Command builder
 # ---------------------------------------------------------------------------
 function Get-ServerHelpText {
-    if ($null -ne $script:ServerHelpText) { return [string]$script:ServerHelpText }
+    $serverPath = [string]$script:ServerExe
+    $helpKey = ''
+    try {
+        $serverFile = Get-Item -LiteralPath $serverPath -ErrorAction Stop
+        $helpKey = $serverPath + '|' + $serverFile.Length + '|' + $serverFile.LastWriteTimeUtc.Ticks
+    } catch { }
+    if ($helpKey -and $null -ne $script:ServerHelpText -and $script:ServerHelpKey -eq $helpKey) { return [string]$script:ServerHelpText }
+    if ($null -ne $script:ServerHelpText -and -not $helpKey) { return [string]$script:ServerHelpText }
     $text = ''
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $text = (& $script:ServerExe --help 2>&1 | Out-String)
+        $text = (& $serverPath --help 2>&1 | Out-String)
     } catch {
         $text = ''
     } finally {
         $ErrorActionPreference = $prevEap
     }
     $script:ServerHelpText = $text
+    $script:ServerHelpKey = $helpKey
     return $text
 }
 
@@ -2368,9 +2701,13 @@ function Build-ServerArgs {
 function Get-UvPath {
     $localUv = Join-Path $script:UvDir 'uv.exe'
     if (Test-Path -LiteralPath $localUv -PathType Leaf) { return $localUv }
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:UvPathCache)) { return [string]$script:UvPathCache }
     $c = Get-Command uv.exe -ErrorAction SilentlyContinue
     if (-not $c) { $c = Get-Command uv -ErrorAction SilentlyContinue }
-    if ($c) { return [string]$c.Source }
+    if ($c) {
+        $script:UvPathCache = [string]$c.Source
+        return [string]$c.Source
+    }
     return ''
 }
 
@@ -6373,7 +6710,21 @@ function Show-Choice {
     )
     $sel = $Default
     if ($sel -lt 0 -or $sel -ge $Options.Count) { $sel = 0 }
+    $drawn = $false
+    $prevSel = -1
+    $optTops = @{}
     while ($true) {
+        if ($drawn) {
+            if ($sel -ne $prevSel) {
+                if ($prevSel -ge 0 -and $optTops.ContainsKey($prevSel)) {
+                    Write-RowAt ([int]$optTops[$prevSel]) ('   ' + $Options[$prevSel]) $false 'Gray'
+                }
+                if ($optTops.ContainsKey($sel)) {
+                    Write-RowAt ([int]$optTops[$sel]) (' > ' + $Options[$sel]) $true 'Gray'
+                }
+                $prevSel = $sel
+            }
+        } else {
         Clear-Screen
         Show-Header $Title
         Write-Host ''
@@ -6391,6 +6742,11 @@ function Show-Choice {
         }
         Write-Host ''
         Write-Footer '  ↑↓ navegar   Enter confirmar   Esc cancelar'
+        $optTops = @{}
+        foreach ($hitKey in @($script:Hit.Keys)) { $optTops[[int]$script:Hit[$hitKey]] = [int]$hitKey }
+        $drawn = $true
+        $prevSel = $sel
+        }
         $key = Read-Key
         if ($key.Key -eq 'MouseLeft') {
             if ($key.Index -ge 0 -and $key.Index -lt $Options.Count) { return $key.Index }
@@ -6419,7 +6775,7 @@ function Get-ContentHash {
     try { return [BitConverter]::ToString($sha.ComputeHash($data)) } finally { $sha.Dispose() }
 }
 
-function Get-RemoteLauncher {
+function Get-RemoteCommit {
     try {
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         $apiUrl = 'https://api.github.com/repos/' + $script:GitHubRepo + '/commits?path=' + [Uri]::EscapeDataString($script:GitHubFile) + '&per_page=1'
@@ -6433,7 +6789,27 @@ function Get-RemoteLauncher {
         if ($null -eq $commit -or [string]::IsNullOrWhiteSpace([string]$commit.sha)) { return $null }
         $sha = ([string]$commit.sha).ToLowerInvariant()
         if ($sha -notmatch '^[0-9a-f]{40}$') { return $null }
-        $rawUrl = 'https://raw.githubusercontent.com/' + $script:GitHubRepo + '/' + $sha + '/' + $script:GitHubFile
+        return [pscustomobject]@{
+            Sha = $sha
+            Message = ([string]$commit.commit.message -split '\r?\n')[0]
+            Url = [string]$commit.html_url
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Get-RemoteLauncher {
+    param($Commit)
+    if ($null -eq $Commit -or [string]$Commit.Sha -notmatch '^[0-9a-f]{40}$') { return $null }
+    try {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+        $headers = @{
+            'User-Agent' = 'llama-launcher-updater'
+            'Accept' = 'application/vnd.github+json'
+            'Cache-Control' = 'no-cache'
+        }
+        $rawUrl = 'https://raw.githubusercontent.com/' + $script:GitHubRepo + '/' + ([string]$Commit.Sha) + '/' + $script:GitHubFile
         $response = Invoke-WebRequest -Uri $rawUrl -Headers $headers -Method Get -TimeoutSec 25 -UseBasicParsing
         $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$response.Content)
         $content = [System.Text.Encoding]::UTF8.GetString($bytes)
@@ -6443,9 +6819,9 @@ function Get-RemoteLauncher {
         if ($content -notmatch '(?m)^function Install-LlamaServer\s*\{') { return $null }
         return [pscustomobject]@{
             Bytes = $bytes
-            Sha = $sha
-            Message = ([string]$commit.commit.message -split '\r?\n')[0]
-            Url = [string]$commit.html_url
+            Sha = [string]$Commit.Sha
+            Message = [string]$Commit.Message
+            Url = [string]$Commit.Url
         }
     } catch {
         return $null
@@ -6478,17 +6854,17 @@ function Test-UpdateAvailable {
     if ($env:LLAMA_UPDATED -eq '1') { return $false }
     $self = $env:LLAMA_BAT
     if ([string]::IsNullOrWhiteSpace($self) -or -not (Test-Path -LiteralPath $self)) { return $false }
-    Write-Host '  Verificando atualizações...' -ForegroundColor DarkGray
-    $remote = Get-RemoteLauncher
-    if ($null -eq $remote) { return $false }
-    $script:RemoteCommitSha = $remote.Sha
-    $script:RemoteCommitMessage = $remote.Message
-    $script:RemoteCommitUrl = $remote.Url
+    $commit = Get-RemoteCommit
+    if ($null -eq $commit) { return $false }
+    $script:RemoteCommitSha = $commit.Sha
+    $script:RemoteCommitMessage = $commit.Message
+    $script:RemoteCommitUrl = $commit.Url
     $marker = $env:LLAMA_UPDATE_MARKER
     $installedSha = ''
     if (-not [string]::IsNullOrWhiteSpace($marker) -and (Test-Path -LiteralPath $marker)) {
-        try { $installedSha = (Get-Content -LiteralPath $marker -Raw -ErrorAction Stop).Trim().ToLowerInvariant() } catch { }
+        try { $installedSha = ((Get-Content -LiteralPath $marker -Raw -ErrorAction Stop).Trim() -split '\r?\n')[0].Trim().ToLowerInvariant() } catch { }
     }
+    $remote = $null
     if ($installedSha -match '^[0-9a-f]{40}$') {
         $installedMessage = ''
         $markerLines = @()
@@ -6504,21 +6880,96 @@ function Test-UpdateAvailable {
         }
         if (-not [string]::IsNullOrWhiteSpace($installedMessage)) { $script:LauncherVersion = $installedMessage }
         else { $script:LauncherVersion = 'commit ' + $installedSha.Substring(0, 7) }
-        if ($installedSha -eq $remote.Sha) { return $false }
+        if ($installedSha -eq $commit.Sha) { return $false }
     } else {
+        $remote = Get-RemoteLauncher $commit
+        if ($null -eq $remote) { return $false }
         try { $local = [System.IO.File]::ReadAllBytes($self) } catch { return $false }
         if ((Get-ContentHash $remote.Bytes) -eq (Get-ContentHash $local)) {
-            $script:LauncherVersion = $remote.Message
-            if ([string]::IsNullOrWhiteSpace($script:LauncherVersion)) { $script:LauncherVersion = 'commit ' + $remote.Sha.Substring(0, 7) }
+            $script:LauncherVersion = $commit.Message
+            if ([string]::IsNullOrWhiteSpace($script:LauncherVersion)) { $script:LauncherVersion = 'commit ' + $commit.Sha.Substring(0, 7) }
             if (-not [string]::IsNullOrWhiteSpace($marker)) {
-                try { [System.IO.File]::WriteAllText($marker, ($remote.Sha + [Environment]::NewLine + $script:LauncherVersion), [System.Text.Encoding]::UTF8) } catch { }
+                try { [System.IO.File]::WriteAllText($marker, ($commit.Sha + [Environment]::NewLine + $script:LauncherVersion), [System.Text.Encoding]::UTF8) } catch { }
             }
             return $false
         }
     }
+    if ($null -eq $remote) {
+        $remote = Get-RemoteLauncher $commit
+        if ($null -eq $remote) { return $false }
+    }
     $script:UpdateBytes = $remote.Bytes
     $script:UpdateAvailable = $true
     return $true
+}
+
+function Start-UpdateCheck {
+    if ($script:UpdatePs) { return }
+    if ($env:LLAMA_UPDATED -eq '1') { return }
+    $self = $env:LLAMA_BAT
+    if ([string]::IsNullOrWhiteSpace($self) -or -not (Test-Path -LiteralPath $self)) { return }
+    $defs = @(
+        ('function Get-ContentHash { ' + ${function:Get-ContentHash}.ToString() + ' }'),
+        ('function Get-RemoteCommit { ' + ${function:Get-RemoteCommit}.ToString() + ' }'),
+        ('function Get-RemoteLauncher { ' + ${function:Get-RemoteLauncher}.ToString() + ' }'),
+        ('function Get-CommitSubject { ' + ${function:Get-CommitSubject}.ToString() + ' }'),
+        ('function Test-UpdateAvailable { ' + ${function:Test-UpdateAvailable}.ToString() + ' }')
+    ) -join "`n"
+    $ps = $null
+    $handle = $null
+    try {
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({
+            param($Defs, $Repo, $File, $Bat, $Marker, $Updated)
+            $script:GitHubRepo = $Repo
+            $script:GitHubFile = $File
+            $script:LauncherVersion = ''
+            $script:UpdateAvailable = $false
+            $script:UpdateBytes = $null
+            $script:RemoteCommitSha = ''
+            $script:RemoteCommitMessage = ''
+            $script:RemoteCommitUrl = ''
+            $env:LLAMA_BAT = $Bat
+            $env:LLAMA_UPDATE_MARKER = $Marker
+            if ($Updated) { $env:LLAMA_UPDATED = '1' }
+            Invoke-Expression $Defs
+            $available = [bool](Test-UpdateAvailable)
+            [pscustomobject]@{
+                Available = $available
+                Bytes = $script:UpdateBytes
+                Sha = [string]$script:RemoteCommitSha
+                Message = [string]$script:RemoteCommitMessage
+                Url = [string]$script:RemoteCommitUrl
+                LauncherVersion = [string]$script:LauncherVersion
+            }
+        }).AddArgument($defs).AddArgument([string]$script:GitHubRepo).AddArgument([string]$script:GitHubFile).AddArgument([string]$self).AddArgument([string]$env:LLAMA_UPDATE_MARKER).AddArgument([bool]($env:LLAMA_UPDATED -eq '1'))
+        $handle = $ps.BeginInvoke()
+    } catch { }
+    $script:UpdatePs = $ps
+    $script:UpdateHandle = $handle
+}
+
+function Complete-UpdateCheck {
+    if (-not $script:UpdatePs) { return [bool]$script:UpdateAvailable }
+    $ps = $script:UpdatePs
+    $handle = $script:UpdateHandle
+    $script:UpdatePs = $null
+    $script:UpdateHandle = $null
+    try {
+        $result = @($ps.EndInvoke($handle))
+        $res = $result | Where-Object { $null -ne $_ } | Select-Object -Last 1
+        if ($res) {
+            $script:UpdateAvailable = [bool]$res.Available
+            $script:UpdateBytes = $res.Bytes
+            $script:RemoteCommitSha = [string]$res.Sha
+            $script:RemoteCommitMessage = [string]$res.Message
+            $script:RemoteCommitUrl = [string]$res.Url
+            if (-not [string]::IsNullOrWhiteSpace([string]$res.LauncherVersion)) { $script:LauncherVersion = [string]$res.LauncherVersion }
+        }
+    } catch { } finally {
+        try { $ps.Dispose() } catch { }
+    }
+    return [bool]$script:UpdateAvailable
 }
 
 function Save-UpdateFile {
@@ -6567,14 +7018,10 @@ function Show-UpdatePrompt {
 # First-run diagnostics and portable component installer
 # ---------------------------------------------------------------------------
 function Get-NvidiaDriverVersion {
-    $nvidiaSmi = Get-NvidiaSmiPath
-    if (-not $nvidiaSmi) { return $null }
+    if ($script:Gpu -and $script:Gpu.PSObject.Properties['DriverVersion'] -and $script:Gpu.DriverVersion) { return $script:Gpu.DriverVersion }
     try {
-        $out = & $nvidiaSmi --query-gpu=driver_version --format=csv,noheader 2>$null
-        if ($LASTEXITCODE -eq 0 -and $out) {
-            $v = ([string]@($out)[0]).Trim()
-            if ($v -match '^\d+\.\d+') { return [version]$Matches[0] }
-        }
+        $gpu = Get-GpuInfo
+        if ($gpu -and $gpu.DriverVersion) { return $gpu.DriverVersion }
     } catch { }
     return $null
 }
@@ -6585,6 +7032,19 @@ function Test-ServerExecutable {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         $r.Error = 'Executável não encontrado.'
         return $r
+    }
+    $cacheKey = ''
+    try {
+        $serverFile = Get-Item -LiteralPath $Path -ErrorAction Stop
+        $cacheKey = $Path + '|' + $serverFile.Length + '|' + $serverFile.LastWriteTimeUtc.Ticks
+    } catch { }
+    if ($cacheKey -and $script:ServerTestCache.ContainsKey($cacheKey)) {
+        $cached = $script:ServerTestCache[$cacheKey]
+        if ($Path -eq [string]$script:ServerExe) {
+            $script:ServerHelpText = [string]$cached.Help
+            $script:ServerHelpKey = $cacheKey
+        }
+        return $cached
     }
     $prevEap = $ErrorActionPreference
     try {
@@ -6606,6 +7066,11 @@ function Test-ServerExecutable {
     } finally {
         $ErrorActionPreference = $prevEap
     }
+    if ($cacheKey) { $script:ServerTestCache[$cacheKey] = $r }
+    if ($Path -eq [string]$script:ServerExe -and $r.Help) {
+        $script:ServerHelpText = [string]$r.Help
+        $script:ServerHelpKey = $cacheKey
+    }
     return $r
 }
 
@@ -6623,6 +7088,14 @@ function Test-CudaBundle {
 function Get-SetupPythonInfo {
     $uv = Get-UvPath
     if (-not $uv) { return [pscustomobject]@{ Uv = ''; Python = ''; Ok = $false } }
+    $cacheKey = ''
+    try {
+        $uvFile = Get-Item -LiteralPath $uv -ErrorAction Stop
+        $cacheKey = $uv + '|' + $uvFile.Length + '|' + $uvFile.LastWriteTimeUtc.Ticks
+    } catch { }
+    if ($cacheKey -and $script:SetupPythonInfoCache -and $script:SetupPythonInfoKey -eq $cacheKey -and $script:SetupPythonInfoCache.Ok) {
+        return $script:SetupPythonInfoCache
+    }
     $python = ''
     $prevEap = $ErrorActionPreference
     try {
@@ -6633,7 +7106,12 @@ function Get-SetupPythonInfo {
             if (Test-Path -LiteralPath $candidate -PathType Leaf) { $python = $candidate }
         }
     } catch { } finally { $ErrorActionPreference = $prevEap }
-    return [pscustomobject]@{ Uv = $uv; Python = $python; Ok = [bool]$python }
+    $result = [pscustomobject]@{ Uv = $uv; Python = $python; Ok = [bool]$python }
+    if ($cacheKey -and $result.Ok) {
+        $script:SetupPythonInfoKey = $cacheKey
+        $script:SetupPythonInfoCache = $result
+    }
+    return $result
 }
 
 function New-SetupTask {
@@ -7102,6 +7580,22 @@ function Install-PythonDependencies {
 
 function Test-PythonDependencies {
     param([string]$Uv)
+    $depsKey = ''
+    try {
+        $pyInfo = Get-SetupPythonInfo
+        $keyParts = @([string]$Uv)
+        $uvFile = Get-Item -LiteralPath $Uv -ErrorAction Stop
+        $keyParts += [string]$uvFile.Length
+        $keyParts += [string]$uvFile.LastWriteTimeUtc.Ticks
+        if ($pyInfo -and $pyInfo.Python) {
+            $pyFile = Get-Item -LiteralPath ([string]$pyInfo.Python) -ErrorAction Stop
+            $keyParts += [string]$pyInfo.Python
+            $keyParts += [string]$pyFile.Length
+            $keyParts += [string]$pyFile.LastWriteTimeUtc.Ticks
+        }
+        $depsKey = $keyParts -join '|'
+        if ($depsKey -and $script:PythonDepsCacheOk -and $script:PythonDepsCacheKey -eq $depsKey) { return $true }
+    } catch { }
     $p = $null
     try {
         $env:UV_PYTHON_INSTALL_DIR = $script:PythonDir
@@ -7119,7 +7613,12 @@ function Test-PythonDependencies {
         $null = $p.StandardOutput.ReadToEndAsync()
         $null = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; return $false }
-        return ($p.ExitCode -eq 0)
+        $depsOk = ($p.ExitCode -eq 0)
+        if ($depsOk -and $depsKey) {
+            $script:PythonDepsCacheKey = $depsKey
+            $script:PythonDepsCacheOk = $true
+        }
+        return $depsOk
     } catch { return $false } finally { if ($p) { $p.Dispose() } }
 }
 
@@ -7148,6 +7647,13 @@ function Get-SetupDiagnostics {
     }
     if ($serverPath) { $script:ServerExe = $serverPath }
     else { $script:ServerExe = $runtimeServer }
+    if ($serverPath -and $serverTest -and $serverTest.Help) {
+        $script:ServerHelpText = [string]$serverTest.Help
+        try {
+            $chosenFile = Get-Item -LiteralPath $serverPath -ErrorAction Stop
+            $script:ServerHelpKey = $serverPath + '|' + $chosenFile.Length + '|' + $chosenFile.LastWriteTimeUtc.Ticks
+        } catch { }
+    }
 
     if ($serverPath) {
         $detail = 'Executável e opções essenciais validados. ' + [string]$serverTest.Version
@@ -7327,9 +7833,10 @@ function Write-ModelHeader {
         [pscustomobject]@{ Key = 'T'; Sort = 'tamanho'; Label = 'Tamanho'; Width = 8;      Right = $true;  Gap = 2 },
         [pscustomobject]@{ Key = 'P'; Sort = 'tipo';    Label = 'Tipo';    Width = $TypeW; Right = $false; Gap = 0 }
     )
-    $y = [int][Console]::CursorTop
+    $y = 0
+    try { $y = [int][Console]::CursorTop } catch { }
     $x = 3
-    $hits = @()
+    $hits = New-Object 'System.Collections.Generic.List[object]'
     Write-Host '   ' -NoNewline -ForegroundColor DarkGray
     foreach ($c in $cols) {
         $active = ($script:ModelSortKey -eq $c.Sort)
@@ -7339,7 +7846,7 @@ function Write-ModelHeader {
         $color = 'DarkGray'
         if ($active) { $color = 'White' }
         Write-Host $cell -NoNewline -ForegroundColor $color
-        $hits += [pscustomobject]@{ Y = $y; X1 = $x; X2 = ($x + $c.Width - 1); Key = [string]$c.Key }
+        [void]$hits.Add([pscustomobject]@{ Y = $y; X1 = $x; X2 = ($x + $c.Width - 1); Key = [string]$c.Key })
         $x += $c.Width
         if ($c.Gap -gt 0) {
             Write-Host (' ' * $c.Gap) -NoNewline -ForegroundColor DarkGray
@@ -7347,7 +7854,7 @@ function Write-ModelHeader {
         }
     }
     Write-Host ''
-    return $hits
+    return $hits.ToArray()
 }
 
 function Get-CategoryFolders {
@@ -7378,11 +7885,52 @@ function Get-CategoryParent {
     return $Category.Substring(0, $i)
 }
 
+function Get-ModelPickerRow {
+    param($Row, [bool]$Selected, [int]$NameW, [int]$TypeW, [int]$StatusW)
+    $prefix = '   '
+    if ($Selected) { $prefix = ' > ' }
+    if ($Row.Kind -eq 'last') {
+        $lc = $script:LastCfg
+        $label = ('Última config: {0}  |  {1} ctx  |  KV {2}/{3}  |  porta {4}' -f `
+            $lc.Model.Display, (Format-Tokens $lc.Ctx), $lc.Ctk, $lc.Ctv, $lc.Port)
+        return [pscustomobject]@{ Text = ($prefix + '* ' + $label); Color = 'Cyan' }
+    }
+    if ($Row.Kind -eq 'up') {
+        return [pscustomobject]@{ Text = ($prefix + '[..] voltar'); Color = 'Cyan' }
+    }
+    if ($Row.Kind -eq 'folder') {
+        $name = Fit-Text ('[+] ' + $Row.Name) $NameW
+        $size = '{0,8}' -f (Format-GB $Row.Size)
+        $typ = Fit-Text 'pasta' $TypeW
+        $cnt = 'modelo'
+        if ([int]$Row.Count -ne 1) { $cnt = 'modelos' }
+        $sta = Fit-Text ('{0} {1}' -f $Row.Count, $cnt) $StatusW
+        return [pscustomobject]@{ Text = ($prefix + $name + ' ' + $size + '  ' + $typ + ' ' + $sta); Color = 'Cyan' }
+    }
+    $m = $Row.Model
+    $type = Get-ModelTypeLabel $m
+    if ($m.HasVision) { $type += ' [V]' }
+    $status = [string]$Row.Status
+    if (-not $status) { $status = Get-ModelStatusShort $m }
+    $color = 'Red'
+    if ($status -eq 'cabe na GPU') { $color = 'Green' }
+    elseif ($status -eq 'offload parcial') { $color = 'Yellow' }
+    elseif ($status -eq 'CPU' -or $status -eq 'GPU?') { $color = 'DarkGray' }
+    $name = Fit-Text $m.Display $NameW
+    $size = '{0,8}' -f (Format-GB $m.Size)
+    $typ = Fit-Text $type $TypeW
+    $sta = Fit-Text $status $StatusW
+    return [pscustomobject]@{ Text = ($prefix + $name + ' ' + $size + '  ' + $typ + ' ' + $sta); Color = $color }
+}
+
 function Show-ModelPicker {
     param([string]$CurrentPath = '')
 
     $sel = 0
     $rebuild = $true
+    $drawn = $false
+    $prevSel = -1
+    $rowTops = @{}
     $rows = @()
     $keepPath = ''
     $keepFolder = ''
@@ -7396,7 +7944,7 @@ function Show-ModelPicker {
 
     while ($true) {
         if ($rebuild) {
-            $rows = @()
+            $rowsList = New-Object 'System.Collections.Generic.List[object]'
             $cat = [string]$script:ModelCategory
             if ($cat) {
                 $catPrefix = $cat + '\'
@@ -7404,18 +7952,19 @@ function Show-ModelPicker {
                 if (-not $catOk) { $cat = ''; $script:ModelCategory = '' }
             }
             if ($cat) {
-                $rows += [pscustomobject]@{ Kind = 'up'; Cat = (Get-CategoryParent $cat) }
+                [void]$rowsList.Add([pscustomobject]@{ Kind = 'up'; Cat = (Get-CategoryParent $cat) })
             }
             foreach ($fo in @(Get-CategoryFolders $cat)) {
-                $rows += [pscustomobject]@{ Kind = 'folder'; Cat = [string]$fo.Cat; Name = [string]$fo.Name; Count = [int]$fo.Count; Size = [int64]$fo.Size }
+                [void]$rowsList.Add([pscustomobject]@{ Kind = 'folder'; Cat = [string]$fo.Cat; Name = [string]$fo.Name; Count = [int]$fo.Count; Size = [int64]$fo.Size })
             }
             $inCat = @($script:Models | Where-Object { ([string]$_.Category) -ieq $cat })
             foreach ($m in @(Get-SortedModels $inCat)) {
-                $rows += [pscustomobject]@{ Kind = 'model'; Model = $m }
+                [void]$rowsList.Add([pscustomobject]@{ Kind = 'model'; Model = $m; Status = (Get-ModelStatusShort $m) })
             }
             if ($script:LastCfg -and -not $cat) {
-                $rows += [pscustomobject]@{ Kind = 'last'; Model = $script:LastCfg.Model }
+                [void]$rowsList.Add([pscustomobject]@{ Kind = 'last'; Model = $script:LastCfg.Model })
             }
+            $rows = $rowsList.ToArray()
 
             $sel = 0
             if ($keepKind) {
@@ -7444,7 +7993,7 @@ function Show-ModelPicker {
             } elseif (-not $script:LastCfg) {
                 $sel = 0
                 for ($i = 0; $i -lt $rows.Count; $i++) {
-                    if ($rows[$i].Kind -eq 'model' -and (Get-ModelStatusShort $rows[$i].Model) -eq 'cabe na GPU') {
+                    if ($rows[$i].Kind -eq 'model' -and $rows[$i].Status -eq 'cabe na GPU') {
                         $sel = $i
                         break
                     }
@@ -7452,8 +8001,24 @@ function Show-ModelPicker {
             }
             $keepIdx = -1
             $rebuild = $false
+            $drawn = $false
         }
 
+        if ($drawn) {
+            if ($sel -ne $prevSel) {
+                $pw2 = Get-UIWidth
+                $pnw = [Math]::Max(20, $pw2 - 48)
+                if ($prevSel -ge 0 -and $prevSel -lt $rows.Count -and $rowTops.ContainsKey($prevSel)) {
+                    $pd = Get-ModelPickerRow $rows[$prevSel] $false $pnw 13 17
+                    Write-RowAt ([int]$rowTops[$prevSel]) $pd.Text $false $pd.Color
+                }
+                if ($sel -ge 0 -and $sel -lt $rows.Count -and $rowTops.ContainsKey($sel)) {
+                    $sd = Get-ModelPickerRow $rows[$sel] $true $pnw 13 17
+                    Write-RowAt ([int]$rowTops[$sel]) $sd.Text $true $sd.Color
+                }
+                $prevSel = $sel
+            }
+        } else {
         Clear-Screen
         if ([string]::IsNullOrWhiteSpace($script:LauncherVersion)) {
         Show-Header ''
@@ -7499,52 +8064,29 @@ function Show-ModelPicker {
             if ($row.Kind -eq 'last') { Write-Host '' }
             Register-Hit $i
 
-            if ($row.Kind -eq 'last') {
-                $lc = $script:LastCfg
-                $label = ('Última config: {0}  |  {1} ctx  |  KV {2}/{3}  |  porta {4}' -f `
-                    $lc.Model.Display, (Format-Tokens $lc.Ctx), $lc.Ctk, $lc.Ctv, $lc.Port)
-                $txt = $prefix + '* ' + $label
-                Write-Row $txt $isSel 'Cyan'
-            } elseif ($row.Kind -eq 'up') {
-                Write-Row ($prefix + '[..] voltar') $isSel 'Cyan'
-            } elseif ($row.Kind -eq 'folder') {
-                $name = Fit-Text ('[+] ' + $row.Name) $nameW
-                $size = '{0,8}' -f (Format-GB $row.Size)
-                $typ = Fit-Text 'pasta' $typeW
-                $cnt = 'modelo'
-                if ([int]$row.Count -ne 1) { $cnt = 'modelos' }
-                $sta = Fit-Text ('{0} {1}' -f $row.Count, $cnt) $statusW
-                Write-Row ($prefix + $name + ' ' + $size + '  ' + $typ + ' ' + $sta) $isSel 'Cyan'
-            } else {
-                $m = $row.Model
-                $type = Get-ModelTypeLabel $m
-                if ($m.HasVision) { $type += ' [V]' }
-                $status = Get-ModelStatusShort $m
-                $color = 'Red'
-                if ($status -eq 'cabe na GPU') { $color = 'Green' }
-                elseif ($status -eq 'offload parcial') { $color = 'Yellow' }
-                elseif ($status -eq 'CPU' -or $status -eq 'GPU?') { $color = 'DarkGray' }
-
-                $name = Fit-Text $m.Display $nameW
-                $size = '{0,8}' -f (Format-GB $m.Size)
-                $typ = Fit-Text $type $typeW
-                $sta = Fit-Text $status $statusW
-                $txt = $prefix + $name + ' ' + $size + '  ' + $typ + ' ' + $sta
-                Write-Row $txt $isSel $color
-            }
+            $disp = Get-ModelPickerRow $row $isSel $nameW $typeW $statusW
+            Write-Row $disp.Text $isSel $disp.Color
         }
 
         Write-Host ''
         Write-Host ('  ' + ('-' * [Math]::Max(10, $w - 4))) -ForegroundColor DarkGray
         Write-Host ''
+        $allHits = New-Object 'System.Collections.Generic.List[object]'
         Write-Footer '  Navegar   ↑↓ mover   Enter abrir   L última   E editar última' -Pad @(9, 14, 13, 10)
-        $footHits = @($script:FootHit)
+        [void]$allHits.AddRange(@($script:FootHit))
         Write-Host ''
         Write-Footer '  Ordenar   N nome   T tamanho   P tipo' -Pad @(9, 14, 13, 10)
-        $footHits += @($script:FootHit)
+        [void]$allHits.AddRange(@($script:FootHit))
         Write-Host ''
         Write-Footer ('  Sistema   R recarregar' + (Get-UpdateFooter) + '   Q sair') -Pad @(9, 14, 13, 10)
-        $script:FootHit = $footHits + @($script:FootHit) + @($hdrHits)
+        [void]$allHits.AddRange([object[]]$script:FootHit)
+        [void]$allHits.AddRange([object[]]$hdrHits)
+        $script:FootHit = $allHits.ToArray()
+        $rowTops = @{}
+        foreach ($hitKey in @($script:Hit.Keys)) { $rowTops[[int]$script:Hit[$hitKey]] = [int]$hitKey }
+        $drawn = $true
+        $prevSel = $sel
+        }
 
         $key = Read-Key
         $kn = [string]$key.Key
@@ -7638,51 +8180,54 @@ function Show-ModelPicker {
 # Settings screen
 # ---------------------------------------------------------------------------
 function Get-SettingsRows {
-    param($Cfg)
-    $mi = Get-MemoryEstimate $Cfg
-    $rows = @()
-    $rows += [pscustomobject]@{ Key = 'model'; Label = 'Modelo'; Value = $Cfg.Model.Display; Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'preset'; Label = 'Preset'; Value = (Get-PresetLabel $Cfg.Preset); Color = 'Cyan' }
-    $rows += [pscustomobject]@{ Key = 'ctx'; Label = 'Contexto'; Value = ('{0} tokens  (máx. {1})' -f (Format-Tokens $Cfg.Ctx), (Format-Tokens (Get-MaxCtx $Cfg.Model))); Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'batch'; Label = 'Batch'; Value = (Get-BatchLabel $Cfg.Batch); Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'kv'; Label = 'KV cache'; Value = ('{0}  ~{1:0.0} GB' -f (Find-KvOption $Cfg).Label, $mi.KvGB); Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'cacheram'; Label = 'Cache de prompt'; Value = (Get-CacheRamLabel $Cfg); Color = 'White' }
+    param($Cfg, $Mi = $null, $PortFree = $null)
+    if ($null -eq $Mi) { $Mi = Get-MemoryEstimate $Cfg }
+    $mi = $Mi
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    [void]$rows.Add([pscustomobject]@{ Key = 'model'; Label = 'Modelo'; Value = $Cfg.Model.Display; Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'preset'; Label = 'Preset'; Value = (Get-PresetLabel $Cfg.Preset); Color = 'Cyan' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'ctx'; Label = 'Contexto'; Value = ('{0} tokens  (máx. {1})' -f (Format-Tokens $Cfg.Ctx), (Format-Tokens (Get-MaxCtx $Cfg.Model))); Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'batch'; Label = 'Batch'; Value = (Get-BatchLabel $Cfg.Batch); Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'kv'; Label = 'KV cache'; Value = ('{0}  ~{1:0.0} GB' -f (Find-KvOption $Cfg).Label, $mi.KvGB); Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'cacheram'; Label = 'Cache de prompt'; Value = (Get-CacheRamLabel $Cfg); Color = 'White' })
     if ([int]$Cfg.NPredict -lt 0) {
         $np = '-1 (ilimitado)'
     } else {
         $np = ('{0} tokens' -f $Cfg.NPredict)
     }
-    $rows += [pscustomobject]@{ Key = 'npredict'; Label = 'Máx. resposta'; Value = $np; Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'ngl'; Label = 'GPU'; Value = (Get-NglLabel $Cfg.Ngl $Cfg.Model); Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'threads'; Label = 'Threads'; Value = (Get-ThreadsLabel $Cfg.Threads); Color = 'White' }
+    [void]$rows.Add([pscustomobject]@{ Key = 'npredict'; Label = 'Máx. resposta'; Value = $np; Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'ngl'; Label = 'GPU'; Value = (Get-NglLabel $Cfg.Ngl $Cfg.Model); Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'threads'; Label = 'Threads'; Value = (Get-ThreadsLabel $Cfg.Threads); Color = 'White' })
     if ($Cfg.Model.Mmproj) {
-        $rows += [pscustomobject]@{ Key = 'vision'; Label = 'Visão'; Value = (Get-VisionLabel $Cfg); Color = 'White' }
+        [void]$rows.Add([pscustomobject]@{ Key = 'vision'; Label = 'Visão'; Value = (Get-VisionLabel $Cfg); Color = 'White' })
     }
     $imageColor = 'White'
     if ($Cfg.Image -eq 'on') { $imageColor = 'Cyan' }
     if (-not [string]::IsNullOrWhiteSpace([string]$Cfg.ImagePath) -and -not (Test-Path -LiteralPath ([string]$Cfg.ImagePath) -PathType Leaf)) { $imageColor = 'Red' }
-    $rows += [pscustomobject]@{ Key = 'image'; Label = 'Geração de Imagem'; Value = (Get-ImageLabel $Cfg); Color = $imageColor }
+    [void]$rows.Add([pscustomobject]@{ Key = 'image'; Label = 'Geração de Imagem'; Value = (Get-ImageLabel $Cfg); Color = $imageColor })
     $agentColor = 'White'
     if ($Cfg.Agent -eq 'on') { $agentColor = 'Cyan' }
-    $rows += [pscustomobject]@{ Key = 'agent'; Label = 'Agente'; Value = (Get-AgentLabel $Cfg.Agent); Color = $agentColor }
+    [void]$rows.Add([pscustomobject]@{ Key = 'agent'; Label = 'Agente'; Value = (Get-AgentLabel $Cfg.Agent); Color = $agentColor })
     $researchColor = 'White'
     if ($Cfg.Research -eq 'on') { $researchColor = 'Cyan' }
-    $rows += [pscustomobject]@{ Key = 'research'; Label = 'Pesquisa'; Value = (Get-ResearchLabel $Cfg.Research); Color = $researchColor }
-    $rows += [pscustomobject]@{ Key = 'reasoning'; Label = 'Raciocínio'; Value = (Get-ReasoningLabel $Cfg.Reasoning); Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'template'; Label = 'Template'; Value = (Get-TemplateLabel $Cfg.Template); Color = 'White' }
+    [void]$rows.Add([pscustomobject]@{ Key = 'research'; Label = 'Pesquisa'; Value = (Get-ResearchLabel $Cfg.Research); Color = $researchColor })
+    [void]$rows.Add([pscustomobject]@{ Key = 'reasoning'; Label = 'Raciocínio'; Value = (Get-ReasoningLabel $Cfg.Reasoning); Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'template'; Label = 'Template'; Value = (Get-TemplateLabel $Cfg.Template); Color = 'White' })
     $portColor = 'White'
-    if (-not (Test-PortFree ([int]$Cfg.Port))) { $portColor = 'Red' }
-    $rows += [pscustomobject]@{ Key = 'port'; Label = 'Porta'; Value = ([string]$Cfg.Port); Color = $portColor }
-    $rows += [pscustomobject]@{ Key = 'host'; Label = 'Rede'; Value = (Get-HostLabel $Cfg.Host); Color = 'White' }
-    $rows += [pscustomobject]@{ Key = 'browser'; Label = 'Navegador'; Value = (Get-BrowserLabel $Cfg.Browser); Color = 'White' }
-    $rows += (Get-BenchRow $Cfg)
-    $rows += [pscustomobject]@{ Key = 'start'; Label = 'INICIAR SERVIDOR'; Value = ''; Color = 'Green' }
+    $isPortFree = $false
+    if ($null -ne $PortFree) { $isPortFree = [bool]$PortFree } else { $isPortFree = Test-PortFree ([int]$Cfg.Port) }
+    if (-not $isPortFree) { $portColor = 'Red' }
+    [void]$rows.Add([pscustomobject]@{ Key = 'port'; Label = 'Porta'; Value = ([string]$Cfg.Port); Color = $portColor })
+    [void]$rows.Add([pscustomobject]@{ Key = 'host'; Label = 'Rede'; Value = (Get-HostLabel $Cfg.Host); Color = 'White' })
+    [void]$rows.Add([pscustomobject]@{ Key = 'browser'; Label = 'Navegador'; Value = (Get-BrowserLabel $Cfg.Browser); Color = 'White' })
+    [void]$rows.Add((Get-BenchRow $Cfg))
+    [void]$rows.Add([pscustomobject]@{ Key = 'start'; Label = 'INICIAR SERVIDOR'; Value = ''; Color = 'Green' })
     $lw = 17
     foreach ($r in $rows) {
         if ($r.Key -ne 'start' -and ([string]$r.Label).Length + 3 -gt $lw) { $lw = ([string]$r.Label).Length + 3 }
     }
     $script:SettingsLabelW = $lw
-    return $rows
+    return $rows.ToArray()
 }
 
 function Change-CfgSetting {
@@ -7766,34 +8311,36 @@ function Change-CfgSetting {
     Normalize-Cfg $Cfg
 }
 
-function Write-SettingRow {
+function Get-SettingRowDisplay {
     param($Row, [bool]$Selected)
     $w = Get-UIWidth
     $lw = 17
     if ($script:SettingsLabelW) { $lw = [int]$script:SettingsLabelW }
     if ($Row.Key -eq 'start') {
-        if ($Selected) { $txt = ' > INICIAR SERVIDOR' } else { $txt = '   INICIAR SERVIDOR' }
-        Write-Row $txt $Selected 'Green'
-        return
+        $txt = '   INICIAR SERVIDOR'
+        if ($Selected) { $txt = ' > INICIAR SERVIDOR' }
+        return [pscustomobject]@{ Text = $txt; Color = 'Green' }
     }
     if ($Row.Key -eq 'bench') {
         $prefix = '   '
         if ($Selected) { $prefix = ' > ' }
         $txt = (Fit-Text ($prefix + $Row.Label) $lw) + ' ' + (Cut-Text ([string]$Row.Value) ($w - $lw - 1))
-        if ($Selected) {
-            Write-Row $txt $true
-        } else {
-            Write-Host (Fit-Text $txt $w) -ForegroundColor $Row.Color
-        }
-        return
+        return [pscustomobject]@{ Text = $txt; Color = [string]$Row.Color }
     }
     $label = Fit-Text ('  ' + $Row.Label) $lw
     $value = Cut-Text ([string]$Row.Value) ($w - $lw - 1)
     $txt = $label + ' ' + $value
+    return [pscustomobject]@{ Text = $txt; Color = [string]$Row.Color }
+}
+
+function Write-SettingRow {
+    param($Row, [bool]$Selected)
+    $w = Get-UIWidth
+    $disp = Get-SettingRowDisplay $Row $Selected
     if ($Selected) {
-        Write-Row $txt $true
+        Write-Row $disp.Text $true
     } else {
-        Write-Host (Fit-Text $txt $w) -ForegroundColor $Row.Color
+        Write-Host (Fit-Text $disp.Text $w) -ForegroundColor $disp.Color
     }
 }
 
@@ -8039,9 +8586,44 @@ function Show-Settings {
     $nglBuf = ''
     $snap0 = Get-CfgSnap $Cfg
     $autoBench = $false
+    $cachedSnap = $null
+    $cachedRows = @()
+    $cachedMi = $null
+    $cachedPortFree = $true
+    $cachedAccess = ''
+    $cachedAgentOk = $true
+    $cachedResearchOk = $true
+    $cachedUvOk = $true
+    $cachedImageExists = $false
+    $cachedImageIssue = ''
+    $drawn = $false
+    $prevSel = -1
+    $rowTops = @{}
 
     while ($true) {
-        $rows = @(Get-SettingsRows $Cfg)
+        $benchSnap = ''
+        if ($script:Bench.ContainsKey([string]$Cfg.Model.Path)) { $benchSnap = [string]$script:Bench[[string]$Cfg.Model.Path] }
+        $snapNow = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}|{10}|{11}|{12}|{13}|{14}|{15}|{16}|{17}|{18}|{19}|{20}|{21}|{22}' -f $Cfg.Preset, $Cfg.Ctx, $Cfg.Ctk, $Cfg.Ctv, $Cfg.NPredict, $Cfg.Ngl, $Cfg.Vision, $Cfg.Reasoning, $Cfg.Template, $Cfg.Threads, $Cfg.CacheRam, $Cfg.Batch, $Cfg.Port, $Cfg.Host, $Cfg.Browser, $Cfg.Agent, $Cfg.Research, $Cfg.Image, $Cfg.ImagePath, $Cfg.Model.Path, $Cfg.Model.Size, $script:BenchRunning, $benchSnap
+        if ($snapNow -ne $cachedSnap) {
+            $cachedSnap = $snapNow
+            $cachedMi = Get-MemoryEstimate $Cfg
+            $cachedPortFree = Test-PortFree ([int]$Cfg.Port)
+            $cachedAccess = Get-ServerAccessUrl $Cfg.Host ([int]$Cfg.Port)
+            $cachedAgentOk = $true
+            if ($Cfg.Agent -eq 'on') { $cachedAgentOk = Test-AgentSupported }
+            $cachedResearchOk = $true
+            $cachedUvOk = $true
+            if ($Cfg.Research -eq 'on') {
+                $cachedResearchOk = Test-ResearchSupported
+                $cachedUvOk = [bool](Get-UvPath)
+            }
+            $cachedImageExists = (-not [string]::IsNullOrWhiteSpace([string]$Cfg.ImagePath) -and (Test-Path -LiteralPath ([string]$Cfg.ImagePath) -PathType Leaf))
+            $cachedImageIssue = ''
+            if ($Cfg.Image -eq 'on') { $cachedImageIssue = [string](Get-ImageIssue $Cfg) }
+            $cachedRows = @(Get-SettingsRows $Cfg $cachedMi $cachedPortFree)
+            $drawn = $false
+        }
+        $rows = $cachedRows
         if ($sel -lt 0 -or $sel -ge $rows.Count) {
             $sel = 0
             for ($i = 0; $i -lt $rows.Count; $i++) {
@@ -8049,6 +8631,23 @@ function Show-Settings {
             }
         }
 
+        $forceFull = $false
+        if ($drawn -and $sel -ne $prevSel) {
+            if ($rows[$prevSel].Key -eq 'image' -or $rows[$sel].Key -eq 'image') {
+                $forceFull = $true
+            } else {
+                if ($rowTops.ContainsKey($prevSel)) {
+                    $pd = Get-SettingRowDisplay $rows[$prevSel] $false
+                    Write-RowAt ([int]$rowTops[$prevSel]) $pd.Text $false $pd.Color
+                }
+                if ($rowTops.ContainsKey($sel)) {
+                    $sd = Get-SettingRowDisplay $rows[$sel] $true
+                    Write-RowAt ([int]$rowTops[$sel]) $sd.Text $true $sd.Color
+                }
+                $prevSel = $sel
+            }
+        }
+        if (-not $drawn -or $forceFull) {
         $w = Get-UIWidth
         Clear-Screen
         Show-Header 'Configuração do servidor'
@@ -8074,7 +8673,7 @@ function Show-Settings {
             Write-SettingRow $rows[$i] ($i -eq $sel)
         }
 
-        $mi = Get-MemoryEstimate $Cfg
+        $mi = $cachedMi
         Write-Host ''
 
         $tag = '!'
@@ -8088,30 +8687,30 @@ function Show-Settings {
             if ($Cfg.Ngl -eq 'auto') { $hint = 'Reduza o contexto/KV.' }
             Write-Host ('      ' + $hint) -ForegroundColor DarkYellow
         }
-        if (-not (Test-PortFree ([int]$Cfg.Port))) {
+        if (-not $cachedPortFree) {
             Write-Host ('      Porta {0} em uso.' -f $Cfg.Port) -ForegroundColor Yellow
         }
-        $accessUrl = Get-ServerAccessUrl $Cfg.Host ([int]$Cfg.Port)
+        $accessUrl = $cachedAccess
         if ($Cfg.Host -eq 'tailscale' -and -not $accessUrl) {
             Write-Host '      Tailscale não detectado.' -ForegroundColor Yellow
         } elseif ($accessUrl) {
             Write-Host ('      Acesso: {0}' -f $accessUrl) -ForegroundColor DarkCyan
         }
-        if ($Cfg.Agent -eq 'on' -and -not (Test-AgentSupported)) {
+        if ($Cfg.Agent -eq 'on' -and -not $cachedAgentOk) {
             Write-Host '      Agente: llama-server.exe sem --agent; opção ignorada.' -ForegroundColor Red
         }
         if ($Cfg.Research -eq 'on') {
-            if (-not (Test-ResearchSupported)) {
+            if (-not $cachedResearchOk) {
                 Write-Host '      Pesquisa: llama-server.exe sem --ui-mcp-proxy; opção ignorada.' -ForegroundColor Red
-            } elseif (-not (Get-UvPath)) {
+            } elseif (-not $cachedUvOk) {
                 Write-Host '      Pesquisa: uv não encontrado no PATH.' -ForegroundColor Red
             }
         }
-        if (-not [string]::IsNullOrWhiteSpace([string]$Cfg.ImagePath) -and -not (Test-Path -LiteralPath ([string]$Cfg.ImagePath) -PathType Leaf)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$Cfg.ImagePath) -and -not $cachedImageExists) {
             Write-Host ('      Geração de Imagem: caminho não encontrado: ' + [string]$Cfg.ImagePath) -ForegroundColor Red
         }
         if ($Cfg.Image -eq 'on') {
-            $issue = Get-ImageIssue $Cfg
+            $issue = $cachedImageIssue
             if ($issue) {
                 Write-Host ('      Geração de Imagem: ' + $issue + ' (ignorada ao iniciar).') -ForegroundColor Red
             }
@@ -8135,6 +8734,11 @@ function Show-Settings {
         $footer = '  ↑↓ navegar   ←→ alterar   Enter alternar/confirmar   Esc voltar   Q sair'
         Write-Footer $footer
         Complete-Frame
+        $rowTops = @{}
+        foreach ($hitKey in @($script:Hit.Keys)) { $rowTops[[int]$script:Hit[$hitKey]] = [int]$hitKey }
+        $drawn = $true
+        $prevSel = $sel
+        }
 
         if ($autoBench) {
             $autoBench = $false
@@ -8595,17 +9199,35 @@ function Start-LoadProgress {
                 if ($HeaderRow -ge 0 -and $HeaderCount -gt 0 -and ($sw.ElapsedMilliseconds - $hwLast) -ge 1000) {
                     $hwLast = $sw.ElapsedMilliseconds
                     try {
-                        $sys = 'GPU não detectada'
-                        if ($GpuOk -and $Smi) {
-                            $o = & $Smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
-                            if ($LASTEXITCODE -eq 0 -and $o) {
-                                $freeMb = [int]([double]::Parse((@($o)[0]).Trim(), [Globalization.CultureInfo]::InvariantCulture))
-                                $sys = ('{0}  |  {1:0.0} GB VRAM livre' -f $GpuName, ($freeMb / 1024.0))
-                            } else { $sys = $null }
+                        $sys = $null
+                        try {
+                            $g = [LlamaNative]::GetGpuInfo()
+                            if ($g -and $GpuOk) {
+                                $freeMb = [double]::Parse([string]$g[2], [Globalization.CultureInfo]::InvariantCulture)
+                                $sys = ('{0}  |  {1:0.0} GB VRAM livre' -f [string]$g[0], ($freeMb / 1024.0))
+                            }
+                        } catch { }
+                        if ($null -eq $sys -and $GpuOk -and $Smi) {
+                            try {
+                                $o = & $Smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
+                                if ($LASTEXITCODE -eq 0 -and $o) {
+                                    $freeMb = [int]([double]::Parse((@($o)[0]).Trim(), [Globalization.CultureInfo]::InvariantCulture))
+                                    $sys = ('{0}  |  {1:0.0} GB VRAM livre' -f $GpuName, ($freeMb / 1024.0))
+                                }
+                            } catch { }
                         }
+                        if ($null -eq $sys -and -not $GpuOk) { $sys = 'GPU não detectada' }
                         if ($null -ne $sys) {
-                            $os = Get-CimInstance Win32_OperatingSystem
-                            $sys += ('  |  {0:0.0} GB RAM livre' -f ([int]($os.FreePhysicalMemory / 1024) / 1024.0))
+                            $ramFreeGB = $null
+                            try {
+                                $m = [LlamaNative]::GetMemoryInfo()
+                                if ($m -and [uint64]$m[0] -gt 0) { $ramFreeGB = [double]$m[1] / 1024.0 }
+                            } catch { }
+                            if ($null -eq $ramFreeGB) {
+                                $os = Get-CimInstance Win32_OperatingSystem
+                                $ramFreeGB = [int]($os.FreePhysicalMemory / 1024) / 1024.0
+                            }
+                            $sys += ('  |  {0:0.0} GB RAM livre' -f $ramFreeGB)
                             $wrapped = @(Wrap-Text $sys ($UiWidth - 3))
                             $pw = [Math]::Min([int][Console]::BufferWidth, [int][Console]::WindowWidth) - 1
                             $l = [Console]::CursorLeft
@@ -8943,7 +9565,24 @@ if ($args -contains '--selftest') {
 Initialize-Console
 Initialize-Mouse
 Initialize-Fx
-if (Test-UpdateAvailable) {
+$null = Start-HardwareWatcher
+Start-UpdateCheck
+
+$script:Gpu = Get-GpuInfo
+$script:Mem = Get-MemInfo
+Clear-LauncherTemp
+Clear-SetupDebris
+$setupResult = Invoke-InitialSetup
+Clear-SetupDebris
+if ($setupResult -eq 'exit') {
+    Disable-Mouse
+    try { [Console]::CursorVisible = $true } catch { }
+    exit 0
+}
+Update-Hardware
+Initialize-State
+Refresh-Models
+if (Complete-UpdateCheck) {
     try { [Console]::CursorVisible = $false } catch { }
     if ((Show-UpdatePrompt) -and (Install-LauncherUpdate)) {
         if ([LlamaLauncherJob]::PrepareForUpdate()) {
@@ -8960,21 +9599,6 @@ if (Test-UpdateAvailable) {
         [void](Read-Key)
     }
 }
-
-$script:Gpu = Get-GpuInfo
-$script:Mem = Get-MemInfo
-Clear-LauncherTemp
-Clear-SetupDebris
-$setupResult = Invoke-InitialSetup
-Clear-SetupDebris
-if ($setupResult -eq 'exit') {
-    Disable-Mouse
-    try { [Console]::CursorVisible = $true } catch { }
-    exit 0
-}
-Update-Hardware
-Initialize-State
-Refresh-Models
 
 $exitAll = $false
 try {
@@ -9055,6 +9679,7 @@ try {
     Stop-ResearchServer $script:Research
     Clear-SetupDebris
     Clear-LauncherTemp
+    Stop-HardwareWatcher
     Disable-Mouse
     try { [Console]::CursorVisible = $true } catch { }
     try { $Host.UI.RawUI.WindowTitle = 'Llama Launcher' } catch { }
