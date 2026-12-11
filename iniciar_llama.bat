@@ -2692,9 +2692,7 @@ function Build-ServerArgs {
         $a.Add('--ui-config-file'); $a.Add($UiConfigPath)
     }
     if (($agentEnabled -or $UiConfigPath) -and [string]$Cfg.Host -ne '127.0.0.1') {
-        if ((Get-ServerHelpText) -match '--allow-unauthenticated-tools') {
-            $a.Add('--allow-unauthenticated-tools')
-        }
+        $a.Add('--allow-unauthenticated-tools')
     }
     $a.Add('--host'); $a.Add((Get-BindHost ([string]$Cfg.Host)))
     $a.Add('--port'); $a.Add([string]$Cfg.Port)
