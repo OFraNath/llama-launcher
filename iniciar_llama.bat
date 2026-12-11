@@ -5756,7 +5756,7 @@ def vision_ask(raw, mime, question, max_tokens=700):
         "max_tokens": max_tokens,
         "temperature": 0.2,
         "stream": False,
-        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
+        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
     }
     try:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -5796,7 +5796,7 @@ def translate_prompt(text):
         ],
         "max_tokens": 512,
         "stream": False,
-        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
+        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
     }
     try:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
