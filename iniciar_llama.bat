@@ -6866,7 +6866,7 @@ function Test-UpdateAvailable {
     $marker = $env:LLAMA_UPDATE_MARKER
     $installedSha = ''
     if (-not [string]::IsNullOrWhiteSpace($marker) -and (Test-Path -LiteralPath $marker)) {
-        try { $installedSha = ((Get-Content -LiteralPath $marker -Raw -ErrorAction Stop).Trim() -split '\r?\n')[0].Trim().ToLowerInvariant() } catch { }
+        try { $installedSha = (Get-Content -LiteralPath $marker -Raw -ErrorAction Stop).Trim().ToLowerInvariant() } catch { }
     }
     $remote = $null
     if ($installedSha -match '^[0-9a-f]{40}$') {
