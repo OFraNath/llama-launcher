@@ -2686,7 +2686,7 @@ function Build-ServerArgs {
     if ($agentEnabled) { $a.Add('--agent') }
     if ($UiConfigPath) {
         $a.Add('--ui-mcp-proxy')
-        if ([string]$Cfg.Host -eq '127.0.0.1' -and $script:ResearchPrivateProxySupported) {
+        if ($script:ResearchPrivateProxySupported) {
             $a.Add('--ui-mcp-proxy-allow-private-urls')
         }
         $a.Add('--ui-config-file'); $a.Add($UiConfigPath)
