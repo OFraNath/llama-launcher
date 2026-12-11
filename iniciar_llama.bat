@@ -2682,13 +2682,19 @@ function Build-ServerArgs {
         'legacy'   { $a.Add('--mlock') }
     }
     $a.Add('--parallel'); $a.Add([string]$parallelCfg.Slots)
-    if ([string]$Cfg.Agent -eq 'on' -and (Test-AgentSupported)) { $a.Add('--agent') }
+    $agentEnabled = ([string]$Cfg.Agent -eq 'on' -and (Test-AgentSupported))
+    if ($agentEnabled) { $a.Add('--agent') }
     if ($UiConfigPath) {
         $a.Add('--ui-mcp-proxy')
         if ([string]$Cfg.Host -eq '127.0.0.1' -and $script:ResearchPrivateProxySupported) {
             $a.Add('--ui-mcp-proxy-allow-private-urls')
         }
         $a.Add('--ui-config-file'); $a.Add($UiConfigPath)
+    }
+    if (($agentEnabled -or $UiConfigPath) -and [string]$Cfg.Host -ne '127.0.0.1') {
+        if ((Get-ServerHelpText) -match '--allow-unauthenticated-tools') {
+            $a.Add('--allow-unauthenticated-tools')
+        }
     }
     $a.Add('--host'); $a.Add((Get-BindHost ([string]$Cfg.Host)))
     $a.Add('--port'); $a.Add([string]$Cfg.Port)
