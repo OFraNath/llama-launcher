@@ -5396,7 +5396,7 @@ IMAGE_DIR = (sys.argv[6] if len(sys.argv) > 6 else "").strip()
 VISION = (sys.argv[7] if len(sys.argv) > 7 else "0").strip() == "1"
 
 IMG_MAX = 40
-DEFAULT_NEGATIVE = "(worst quality, low quality, normal quality:1.3), lowres, jpeg artifacts, blurry, (bad anatomy, bad proportions:1.2), extra limbs, missing limbs, fused fingers, (bad hands:1.3), extra fingers, fewer fingers, missing fingers, mutated hands, (bad feet, extra digits:1.1), (asymmetrical eyes:1.2), cross-eyed, mismatched pupils, empty eyes, (asymmetrical face:1.2), deformed face, distorted mouth, (messy hair, hair through clothes:1.1), floating hair strands, (cluttered clothing, excessive frills, over-detailed outfit:1.3), asymmetrical clothing, ribbons everywhere, random straps, fabric errors, wrinkled fabric artifacts, cropped, out of frame, worst crop, text, signature, watermark, logo, artist name, username"
+DEFAULT_NEGATIVE = "worst quality, low quality, blurry, jpeg artifacts, chromatic aberration, watermark, signature, artist name, text, bad anatomy, bad hands, extra fingers, deformed"
 IMG_STORE = {}
 IMG_ORDER = []
 IMG_META = {}
