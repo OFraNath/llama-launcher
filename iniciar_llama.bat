@@ -2769,8 +2769,6 @@ import time
 import ssl
 import socket
 import hashlib
-import sqlite3
-from contextlib import contextmanager
 import threading
 import ipaddress
 import unicodedata
@@ -2869,67 +2867,49 @@ class ValidationError(ResearchError):
 # === Cache and runtime state ===
 
 
+CACHE_MAX_BYTES = 64_000_000
+
+
 class ResearchCache:
     def __init__(self):
-        root = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
-        folder = os.path.join(root, "LlamaResearch")
-        self.path = os.path.join(folder, "research_cache.sqlite3")
         self.lock = threading.RLock()
-        self.available = False
-        try:
-            os.makedirs(folder, exist_ok=True)
-            with self._db() as db:
-                db.execute("CREATE TABLE IF NOT EXISTS cache (kind TEXT NOT NULL, cache_key TEXT NOT NULL, value TEXT NOT NULL, expires REAL NOT NULL, PRIMARY KEY(kind, cache_key))")
-                db.execute("CREATE INDEX IF NOT EXISTS cache_expiry ON cache(expires)")
-                db.execute("PRAGMA journal_mode=WAL")
-            self.available = True
-        except Exception:
-            self.available = False
+        self.items = {}
+        self.size = 0
+        self.available = True
 
-    @contextmanager
-    def _db(self):
-        db = self._connect()
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
-
-    def _connect(self):
-        db = sqlite3.connect(self.path, timeout=4.0, check_same_thread=False)
-        db.execute("PRAGMA busy_timeout=4000")
-        return db
+    def _drop(self, slot):
+        row = self.items.pop(slot, None)
+        if row:
+            self.size -= len(row[0])
 
     def get(self, kind, key):
-        if not self.available:
-            return None
-        digest = hashlib.sha256(str(key).encode("utf-8", "replace")).hexdigest()
-        try:
-            with self.lock, self._db() as db:
-                row = db.execute("SELECT value, expires FROM cache WHERE kind=? AND cache_key=?", (kind, digest)).fetchone()
-                if not row:
-                    return None
-                if row[1] <= time.time():
-                    db.execute("DELETE FROM cache WHERE kind=? AND cache_key=?", (kind, digest))
-                    return None
-                return json.loads(row[0])
-        except Exception:
-            return None
+        slot = (kind, str(key))
+        with self.lock:
+            row = self.items.get(slot)
+            if not row:
+                return None
+            if row[1] <= time.time():
+                self._drop(slot)
+                return None
+            return json.loads(row[0])
 
     def put(self, kind, key, value, ttl):
-        if not self.available:
-            return
-        digest = hashlib.sha256(str(key).encode("utf-8", "replace")).hexdigest()
         try:
             raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-            if len(raw) > 8_000_000:
-                return
-            with self.lock, self._db() as db:
-                db.execute("INSERT OR REPLACE INTO cache(kind,cache_key,value,expires) VALUES(?,?,?,?)", (kind, digest, raw, time.time() + ttl))
-                db.execute("DELETE FROM cache WHERE expires < ?", (time.time(),))
-        except Exception:
+        except (TypeError, ValueError):
             return
-
+        if len(raw) > 8_000_000:
+            return
+        slot = (kind, str(key))
+        now = time.time()
+        with self.lock:
+            self._drop(slot)
+            for old in [k for k, row in self.items.items() if row[1] <= now]:
+                self._drop(old)
+            while self.items and self.size + len(raw) > CACHE_MAX_BYTES:
+                self._drop(next(iter(self.items)))
+            self.items[slot] = (raw, now + ttl)
+            self.size += len(raw)
 
 CACHE = ResearchCache()
 TOKENIZER_STATE = {"available": None}
@@ -6179,10 +6159,21 @@ def is_own_image_url(url):
     return host in ("127.0.0.1", "localhost", "::1") or (own != "" and host == own)
 
 
+INSPECT_CACHE = {}
+INSPECT_CACHE_LOCK = threading.Lock()
+INSPECT_CACHE_TTL = 1800
+INSPECT_CACHE_MAX = 64
+
+
 def tool_inspect_image_url(args):
     url = str(args.get("url") or "").strip()
     if not url:
         raise ValueError("url is required")
+    cache_key = (url, str(args.get("question") or "").strip())
+    with INSPECT_CACHE_LOCK:
+        hit = INSPECT_CACHE.get(cache_key)
+        if hit and hit[1] > time.time():
+            return hit[0]
     m = re.search(r"/img/([A-Za-z0-9]{8,64}\.(?:png|jpg|webp|gif))", url)
     raw = get_stored_image(m.group(1)) if m else None
     if raw is None and m and is_own_image_url(url):
@@ -6202,7 +6193,12 @@ def tool_inspect_image_url(args):
     seen, err = vision_ask(raw, mime, question)
     if not seen:
         raise RuntimeError("could not look at the image: %s" % err)
-    return ("Inspection of the image at %s (internal result; use only these findings, do not add details).\n%s" % (url, seen))
+    result = ("Inspection of the image at %s (internal result; use only these findings, do not add details).\n%s" % (url, seen))
+    with INSPECT_CACHE_LOCK:
+        INSPECT_CACHE[cache_key] = (result, time.time() + INSPECT_CACHE_TTL)
+        while len(INSPECT_CACHE) > INSPECT_CACHE_MAX:
+            INSPECT_CACHE.pop(next(iter(INSPECT_CACHE)))
+    return result
 
 
 def tool_inspect_image(args):
