@@ -11,19 +11,14 @@ EM CADA NOTEBOOK / MÁQUINA
 
 1.  Conecte a máquina à mesma rede Tailscale do PC.
 
-2.  Abra o terminal e instale os plugins:
+2.  Abra o terminal e instale os plugins: 
     opencode plugin add opencode-models-discovery@latest
     opencode plugin add llama-sync@latest
 
-3.  Abra a configuração global do OpenCode (opencode.json ou opencode.jsonc)
-    e adicione este conteúdo:
+3.  Abra a configuração global do OpenCode (opencode.json ou opencode.jsonc) e adicione este conteúdo:
 
 {
   "$schema": "https://opencode.ai/config.json",
-  "compaction": {
-    "auto": true,
-    "buffer": "20%"
-  },
   "plugins": [
     "opencode-models-discovery@latest",
     {
@@ -46,8 +41,7 @@ EM CADA NOTEBOOK / MÁQUINA
   }
 }
 
-4.  Salve o arquivo e reinicie o OpenCode. Selecione um modelo do provedor
-    "Backend do PC".
+4.  Salve o arquivo e reinicie o OpenCode. Selecione um modelo do provedor “Backend do PC”.
 
 5.  Depois de trocar o GGUF no PC, atualize a lista no OpenCode:
     /models-discovery-refresh
@@ -56,7 +50,8 @@ LEMBRETES
 
 -   Repita a configuração em cada máquina que usará o backend.
 -   ***.**.***.** é o IP Tailscale do PC. Altere-o se mudar.
--   Estas instruções são para OpenCode v2. Confira com: opencode --version
+-   Estas instruções são para OpenCode v2. Confira com: opencode
+    –version
 -   O plugin descobre a lista de modelos. Se o GGUF ativo mudar, talvez
     seja necessário atualizar a lista e selecionar o modelo novamente.
 -   O comando "opencode plugin add llama-sync@latest" grava uma entrada
