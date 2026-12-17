@@ -19,16 +19,25 @@ EM CADA NOTEBOOK / MÁQUINA
 
 {
   "$schema": "https://opencode.ai/config.json",
+
+  "compaction": {
+    "auto": true,
+    "buffer": "20%"
+  },
+
   "plugins": [
     "opencode-models-discovery@latest",
     {
       "package": "llama-sync@latest",
-      "options": { "llamacpp": {} }
+      "options": {
+        "llamacpp": {}
+      }
     }
   ],
+
   "providers": {
     "llamacpp": {
-      "name": "Backend do PC",
+      "name": "Strata",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://***.**.***.**:5001/v1",
